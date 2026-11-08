@@ -55,12 +55,25 @@ pub struct EnglishCandidatePool {
 }
 
 struct Weights {
-    raw: Box<[u8]>, tokens: Vec<String>, ids: HashMap<String,usize>, english: Regex,
+    fingerprint: (usize, u64, u64), tokens: Vec<String>, ids: HashMap<String,usize>, english: Regex,
     spellings: Vec<(String, Vec<usize>)>, spelling_index: crate::spelling_index::SpellingIndex, words: HashSet<usize>, embedding: usize, ffn: usize, dilations: Vec<usize>,
     tensors: HashMap<String,Tensor>,
     channel: crate::english_channel::Decoder,
 }
 static SHARED: OnceLock<Mutex<Weak<Weights>>> = OnceLock::new();
+
+fn bytes_fingerprint(bytes: &[u8]) -> (usize, u64, u64) {
+    let mut h1 = 0xcbf29ce484222325u64;
+    let mut h2 = 0x84222325cbf29ce4u64;
+    for chunk in bytes.chunks(8) {
+        let mut word = [0u8; 8];
+        word[..chunk.len()].copy_from_slice(chunk);
+        let v = u64::from_le_bytes(word);
+        h1 = (h1 ^ v).wrapping_mul(0x100000001b3);
+        h2 = (h2.wrapping_add(v)).wrapping_mul(0x9e3779b97f4a7c15);
+    }
+    (bytes.len(), h1, h2)
+}
 
 // Exact causal state at a scored prefix. Eight checkpoints cost at most 1.46 MiB
 // per inference instance with this model; weights remain shared across workers.
@@ -78,8 +91,9 @@ pub struct CnnLanguageModel {
 }
 impl CnnLanguageModel {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self,String> {
+        let fp=bytes_fingerprint(bytes);
         let mut cache=SHARED.get_or_init(||Mutex::new(Weak::new())).lock().map_err(|_|"CNN cache poisoned")?;
-        let weights=match cache.upgrade().filter(|w| w.raw.as_ref()==bytes) {
+        let weights=match cache.upgrade().filter(|w| w.fingerprint==fp) {
             Some(w)=>w,
             None=>{let w=Arc::new(Self::parse(bytes)?);*cache=Arc::downgrade(&w);w}
         };
@@ -153,7 +167,7 @@ impl CnnLanguageModel {
         let spellings: Vec<_> = spellings.into_iter().collect();
         let spelling_index = crate::spelling_index::SpellingIndex::new(spellings.iter().map(|(w,_)|w.as_str()));
         let channel = crate::english_channel::Decoder::new(&spellings, &meta.english_word_ids);
-        Ok(Weights {raw:bytes.into(),tokens:meta.tokens,ids,spellings,spelling_index,words:meta.english_word_ids.into_iter().collect(),
+        Ok(Weights {fingerprint:bytes_fingerprint(bytes),tokens:meta.tokens,ids,spellings,spelling_index,words:meta.english_word_ids.into_iter().collect(),
             english:Regex::new(r"^[A-Za-z0-9]+(?:['’\-][A-Za-z0-9]+)*").unwrap(),
             embedding:meta.embed_dim,ffn:meta.ffn_dim,dilations:meta.dilations,tensors,channel})
     }

@@ -71,6 +71,10 @@ pub mod tokenizer;
 pub mod transcribe;
 pub mod vad_stream;
 pub use silero_vad_rust;
+#[cfg(feature = "cantonese-engine")]
+pub use cantonese_engine::*;
+#[cfg(feature = "cantonese-engine")]
+pub use cantonese_engine::jni_api::*;
 
 /// Returns a list of compile-time optimization flags enabled for this build.
 pub fn optimization_flags() -> Vec<&'static str> {

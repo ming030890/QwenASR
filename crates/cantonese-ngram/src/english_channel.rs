@@ -50,14 +50,56 @@ fn logsum(values:impl Iterator<Item=f64>)->f64 {
 }
 impl Decoder {
     pub fn new(spellings:&[(String,Vec<usize>)], english_ids:&[usize])->Self {
-        let priors:HashMap<_,_>=include_str!("english_channel_data/priors.tsv").lines().map(|l| {
-            let (w,p)=l.split_once('\t').unwrap();(w.to_owned(),p.parse::<f64>().unwrap())
-        }).collect();
+        let bin = crate::ENGLISH_UNIFIED_BIN;
+        let total_words = u32::from_le_bytes([bin[0], bin[1], bin[2], bin[3]]) as usize;
+        let num_blocks = u32::from_le_bytes([bin[4], bin[5], bin[6], bin[7]]) as usize;
+        let data = &bin[8 + num_blocks * 4..];
+        let mut priors = HashMap::with_capacity(35_000);
+        let mut raw_lexicon = Vec::with_capacity(170_000);
+        {
+            let mut pos = 0usize;
+            let mut buf = Vec::with_capacity(64);
+            for _ in 0..total_words {
+                let flags = data[pos];
+                let common = data[pos + 1] as usize;
+                let suffix_len = data[pos + 2] as usize;
+                pos += 3;
+                buf.truncate(common);
+                buf.extend_from_slice(&data[pos..pos + suffix_len]);
+                pos += suffix_len;
+                let freq = if (flags & 0x02) != 0 {
+                    if (flags & 0x04) != 0 {
+                        Some(1.0f64)
+                    } else {
+                        let v = f64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+                        pos += 8;
+                        Some(v)
+                    }
+                } else {
+                    None
+                };
+                let prior = if (flags & 0x08) != 0 {
+                    let p = f64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+                    pos += 8;
+                    Some(p)
+                } else {
+                    None
+                };
+                if freq.is_some() || prior.is_some() {
+                    let word = String::from_utf8(buf.clone()).unwrap();
+                    if let Some(p) = prior {
+                        priors.insert(word.clone(), p);
+                    }
+                    if let Some(f) = freq {
+                        raw_lexicon.push((word, f, prior));
+                    }
+                }
+            }
+        }
         let neural:HashMap<_,_>=spellings.iter().filter_map(|(w,ids)|priors.get(w).map(|p|(w.clone(),(ids.clone(),*p)))).collect();
-        let words:Vec<_>=include_str!("english_channel_data/lexicon.tsv").lines().map(|l| {
-            let (text,f)=l.split_once('\t').unwrap();
-            Word {text:text.to_owned(),log_frequency:f.parse::<f64>().unwrap().ln(),
-                ids:neural.get(text).map(|v|v.0.clone()).unwrap_or_default(),prior:priors.get(text).copied()}
+        let words:Vec<_>=raw_lexicon.into_iter().map(|(text, f, prior)| {
+            let ids = neural.get(&text).map(|v| v.0.clone()).unwrap_or_default();
+            Word { text, log_frequency: f.ln(), ids, prior }
         }).collect();
         let index=crate::spelling_index::SpellingIndex::new(words.iter().map(|w|w.text.as_str()));
         Self {words,index,neural,english_ids:english_ids.to_vec(),

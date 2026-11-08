@@ -16,3 +16,4 @@ qwen-asr = { version = "0.7.0", path = "crates/qwen-asr", default-features = fal
 opt-level = 3
 lto = "fat"
 codegen-units = 1
+panic = "abort"

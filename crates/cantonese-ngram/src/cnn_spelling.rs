@@ -159,9 +159,62 @@ pub fn accept(
 /// A spelling feature, never a blanket veto or an automatic replacement rule.
 /// Pinned SCOWL-derived forms and their notices are bundled with the policy.
 pub fn dictionary_contains(word: &str) -> bool {
-    static WORDS: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
-    WORDS.get_or_init(|| include_str!("english_valid_words.txt").lines().collect())
-        .binary_search(&word).is_ok()
+    let bin = crate::ENGLISH_UNIFIED_BIN;
+    let target = word.as_bytes();
+    if target.is_empty() || target.len() > 64 {
+        return false;
+    }
+    let total_words = u32::from_le_bytes([bin[0], bin[1], bin[2], bin[3]]) as usize;
+    let num_blocks = u32::from_le_bytes([bin[4], bin[5], bin[6], bin[7]]) as usize;
+    let data_base = 8 + num_blocks * 4;
+    let data = &bin[data_base..];
+    let block_offset = |b: usize| -> usize {
+        let idx = 8 + b * 4;
+        u32::from_le_bytes([bin[idx], bin[idx + 1], bin[idx + 2], bin[idx + 3]]) as usize
+    };
+    let first_word = |b: usize| -> &[u8] {
+        let off = block_offset(b);
+        let len = data[off + 2] as usize;
+        &data[off + 3..off + 3 + len]
+    };
+    let mut lo = 0usize;
+    let mut hi = num_blocks;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if first_word(mid) <= target {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo == 0 {
+        return false;
+    }
+    let b = lo - 1;
+    let count = (total_words - b * 32).min(32);
+    let mut pos = block_offset(b);
+    let mut buf = [0u8; 64];
+    for _ in 0..count {
+        let flags = data[pos];
+        let common = data[pos + 1] as usize;
+        let suffix_len = data[pos + 2] as usize;
+        pos += 3;
+        let len = common + suffix_len;
+        buf[common..len].copy_from_slice(&data[pos..pos + suffix_len]);
+        pos += suffix_len;
+        if (flags & 0x02) != 0 && (flags & 0x04) == 0 {
+            pos += 8;
+        }
+        if (flags & 0x08) != 0 {
+            pos += 8;
+        }
+        match buf[..len].cmp(target) {
+            std::cmp::Ordering::Equal => return (flags & 0x01) != 0,
+            std::cmp::Ordering::Greater => return false,
+            std::cmp::Ordering::Less => {}
+        }
+    }
+    false
 }
 
 pub fn canonical(word: &str) -> Option<String> {

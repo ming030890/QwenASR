@@ -11,7 +11,10 @@ pub mod touch;
 pub mod hwr;
 pub mod hybrid;
 #[cfg(feature = "android")]
-mod jni_api;
+pub mod jni_api;
+#[used]
+pub static DATA_PROVENANCE: [u8; 125] = *include_bytes!(concat!(env!("OUT_DIR"), "/provenance.txt"));
+pub(crate) static ENGLISH_UNIFIED_BIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/english_unified.bin"));
 pub mod memory;
 pub mod neural;
 pub mod phrases;

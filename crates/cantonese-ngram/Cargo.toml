@@ -27,3 +27,4 @@ android = ["dep:jni"]
 opt-level = 3
 lto = true
 codegen-units = 1
+panic = "abort"
