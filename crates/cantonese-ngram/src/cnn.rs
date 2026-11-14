@@ -189,7 +189,8 @@ impl CnnLanguageModel {
         (output,units)
     }
     pub fn context(&self,left:&str)->Vec<usize> {
-        let ids=self.tokenize_with_units(left).0;
+        let current_line=left.rsplit(['\n','\r']).next().unwrap_or(left);
+        let ids=self.tokenize_with_units(current_line).0;
         let n=ids.len().min(32);let mut result=vec![0;32-n];result.extend_from_slice(&ids[ids.len()-n..]);result
     }
     fn step(&mut self,id:usize) {
@@ -602,8 +603,10 @@ impl CnnLanguageModel {
             if cap1 && best.edits >= 2 && !known {
                 return false;
             }
+            let runner = ranked.iter().find(|r| !r.word.eq_ignore_ascii_case(&best.word))
+                .map(|r|(r.score, r.edits, r.completed_chars, r.word.as_str()));
             crate::cnn_spelling::accept(&input, known, &best.word, best.completed_chars,
-                best.score, best.edits, ranked.get(1).map(|r|(r.score, r.edits, r.completed_chars, r.word.as_str())), literal_score)
+                best.score, best.edits, runner, literal_score)
         }).map(|best|best.word.clone());
         for evidence in &apostrophe_evidence {
             ranked.insert(0, EnglishSuggestion { word: evidence.word.clone(),
@@ -645,8 +648,18 @@ impl CnnLanguageModel {
         let surface = |word: &str| {
             let mut result = crate::cnn_spelling::canonical(word)
                 .and_then(|key| self.weights.spellings.binary_search_by(|(w, _)| w.cmp(&key)).ok())
-                .and_then(|index| self.weights.spellings[index].1.iter().copied()
-                    .max_by(|&a, &b| logp[a].total_cmp(&logp[b]).then(b.cmp(&a))))
+                .and_then(|index| {
+                    let ids = &self.weights.spellings[index].1;
+                    let lower_id = ids.iter().copied()
+                        .find(|&id| self.weights.tokens[id].bytes().all(|b| !b.is_ascii_uppercase()));
+                    ids.iter().copied()
+                        .filter(|&id| {
+                            if cap1 || sentence_start { return true; }
+                            let Some(lid) = lower_id else { return true; };
+                            id <= lid || self.weights.tokens[id] == "I"
+                        })
+                        .max_by(|&a, &b| logp[a].total_cmp(&logp[b]).then(b.cmp(&a)))
+                })
                 .map(|id| {
                     let token = &self.weights.tokens[id];
                     // One-letter spellings can use byte fallback IDs. Their

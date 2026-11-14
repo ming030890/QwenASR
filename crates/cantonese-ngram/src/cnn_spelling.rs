@@ -110,7 +110,7 @@ pub fn accept(
         }
     }
 
-    let first_diff = if !typed_b.is_empty() && !word_b.is_empty() && typed_b[0] != word_b[0] { 1.0 } else { 0.0 };
+    let first_diff = if !typed_b.is_empty() && !word_b.is_empty() && typed_b[0].to_ascii_lowercase() != word_b[0].to_ascii_lowercase() { 1.0 } else { 0.0 };
     let is_space_split = if is_split { 1.0 } else { 0.0 };
     let apostrophe_feat = if typed.contains('\'') || typed.contains('’') { 1.0 } else { 0.0 };
     let completed_feat = completed as f64;

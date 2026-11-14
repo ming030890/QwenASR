@@ -28,8 +28,12 @@ pub struct VadStreamConfig {
     pub max_speech_sec: f32,
     /// Streaming forward chunk size in seconds (default 0.44 s).
     pub stream_chunk_sec: f32,
-    /// Number of tokens to roll back per chunk (default 1).
+    /// Number of tokens to roll back per chunk (default 2).
     pub stream_rollback: i32,
+    /// Number of initial chunks kept unfixed before locking stable prefix tokens (default 2).
+    pub stream_unfixed_chunks: i32,
+    /// Maximum autoregressive tokens decoded per streaming chunk (default 24).
+    pub stream_max_new_tokens: i32,
     /// Adaptive buffer drain when backlog builds up.
     pub adaptive_drain: bool,
 }
@@ -39,12 +43,14 @@ impl Default for VadStreamConfig {
         Self {
             threshold: 0.50,
             neg_threshold: 0.35,
-            min_silence_ms: 800,
+            min_silence_ms: 600,
             speech_pad_ms: 180,
-            speech_tail_pad_ms: 100,
+            speech_tail_pad_ms: 0,
             max_speech_sec: 25.0,
             stream_chunk_sec: 0.40,
             stream_rollback: 2,
+            stream_unfixed_chunks: 2,
+            stream_max_new_tokens: 24,
             adaptive_drain: true,
         }
     }
@@ -177,6 +183,8 @@ impl VadStreamSession {
         // Apply config to context
         ctx.stream_chunk_sec = self.config.stream_chunk_sec;
         ctx.stream_rollback = self.config.stream_rollback;
+        ctx.stream_unfixed_chunks = self.config.stream_unfixed_chunks;
+        ctx.stream_max_new_tokens = self.config.stream_max_new_tokens;
         ctx.stream_adaptive_drain = self.config.adaptive_drain;
 
         for &sample in pcm {
@@ -235,10 +243,9 @@ impl VadStreamSession {
                                 false,
                             ) {
                                 if !delta.is_empty() {
-                                    let c_delta = ctx.convert_chinese(&delta);
-                                    on_delta(&c_delta);
+                                    on_delta(&delta);
                                     events.push(VadStreamEvent::TextDelta {
-                                        delta: c_delta,
+                                        delta,
                                         audio_ms: current_audio_ms,
                                     });
                                 }
@@ -300,16 +307,15 @@ impl VadStreamSession {
                             true,
                         ) {
                             if !delta.is_empty() {
-                                let c_delta = ctx.convert_chinese(&delta);
-                                on_delta(&c_delta);
+                                on_delta(&delta);
                                 events.push(VadStreamEvent::TextDelta {
-                                    delta: c_delta,
+                                    delta,
                                     audio_ms: current_audio_ms,
                                 });
                             }
                         }
 
-                        let full_text = ctx.convert_chinese(self.stream_state.text().trim());
+                        let full_text = self.stream_state.text().trim().to_string();
                         if !full_text.is_empty() {
                             self.accumulated_full_text.push_str(&full_text);
                         }
@@ -350,10 +356,9 @@ impl VadStreamSession {
                                 false,
                             ) {
                                 if !delta.is_empty() {
-                                    let c_delta = ctx.convert_chinese(&delta);
-                                    on_delta(&c_delta);
+                                    on_delta(&delta);
                                     events.push(VadStreamEvent::TextDelta {
-                                        delta: c_delta,
+                                        delta,
                                         audio_ms: current_audio_ms,
                                     });
                                 }
@@ -403,16 +408,15 @@ impl VadStreamSession {
                 true,
             ) {
                 if !delta.is_empty() {
-                    let c_delta = ctx.convert_chinese(&delta);
-                    on_delta(&c_delta);
+                    on_delta(&delta);
                     events.push(VadStreamEvent::TextDelta {
-                        delta: c_delta,
+                        delta,
                         audio_ms: current_audio_ms,
                     });
                 }
             }
 
-            let full_text = ctx.convert_chinese(self.stream_state.text().trim());
+            let full_text = self.stream_state.text().trim().to_string();
             if !full_text.is_empty() {
                 self.accumulated_full_text.push_str(&full_text);
             }

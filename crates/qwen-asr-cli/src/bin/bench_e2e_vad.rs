@@ -21,9 +21,8 @@ struct SampleEntry {
 }
 
 fn normalize_text(text: &str) -> String {
-    let converted = zhconv::zhconv(text, zhconv::Variant::ZhHans);
     let mut out = String::new();
-    for c in converted.chars() {
+    for c in text.chars() {
         if c.is_alphanumeric() {
             for lc in c.to_lowercase() {
                 out.push(lc);
@@ -367,7 +366,6 @@ fn main() {
     let mut ctx = QwenCtx::load(&model_dir).expect("failed to load model");
     ctx.set_force_language(&language)
         .expect("unsupported language");
-    ctx.set_chinese_variant("zh-Hant").ok();
 
     let samples = load_samples(&manifest_path, max_clips);
     eprintln!("Loaded {} sample clips with reference text.", samples.len());

@@ -8,6 +8,10 @@ Traditional→Simplified (OpenCC `t2s` / `zhconv`) before scoring.
 **Scoring:** character error rate, punctuation + whitespace stripped (headline);
 with-punct shown for reference.
 
+These historical scores used script conversion. The current evaluation helpers
+preserve Chinese scripts after removal of the conversion dependency; new scores
+must use a fresh transcript cache and are not directly comparable to these tables.
+
 ## 1. Baseline CER
 
 | Split | clips | corpus CER (no-punct) | macro CER | with-punct |

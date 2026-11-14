@@ -72,9 +72,6 @@ pub struct QwenCtx {
     pub prompt: Option<String>,
     pub force_language: Option<String>,
 
-    // Optional Simplified->Traditional (or other variant) output conversion.
-    // None = no conversion (raw model output).
-    pub chinese_variant: Option<zhconv::Variant>,
     /// Optional in-decoder Cantonese Chinese conversion adapter.
     pub adapter: Option<crate::adapter::CantoneseZhconvAdapter>,
     pub prompt_tokens: Option<Vec<i32>>,
@@ -195,8 +192,8 @@ impl QwenCtx {
             search_sec: 3.0,
             stream_chunk_sec: 0.48,
             stream_rollback: 1,
-            stream_unfixed_chunks: 1,
-            stream_max_new_tokens: 16,
+            stream_unfixed_chunks: 2,
+            stream_max_new_tokens: 24,
             past_text_conditioning: true,
             skip_silence: true,
             stream_adaptive_drain: false,
@@ -204,7 +201,6 @@ impl QwenCtx {
             stream_stop: None,
             prompt: None,
             force_language: None,
-            chinese_variant: None,
             adapter,
             prompt_tokens: None,
             force_prompt_tokens: None,
@@ -255,37 +251,6 @@ impl QwenCtx {
                 Ok(())
             }
             None => Err(()),
-        }
-    }
-
-    /// Enable conversion of decoded text to a Chinese variant.
-    ///
-    /// Qwen3-ASR emits Simplified Chinese; set e.g. `"zh-Hant"`, `"zh-TW"`, or
-    /// `"zh-HK"` to convert the output to Traditional Chinese. Pass an empty
-    /// string, `"off"`, or `"none"` to disable conversion. Returns `Err(())` if
-    /// the variant string is not recognized.
-    #[allow(clippy::result_unit_err)]
-    pub fn set_chinese_variant(&mut self, variant: &str) -> Result<(), ()> {
-        let v = variant.trim();
-        if v.is_empty() || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("none") {
-            self.chinese_variant = None;
-            return Ok(());
-        }
-        match v.parse::<zhconv::Variant>() {
-            Ok(parsed) => {
-                self.chinese_variant = Some(parsed);
-                Ok(())
-            }
-            Err(_) => Err(()),
-        }
-    }
-
-    /// Apply the configured Chinese conversion to `text`. Returns `text`
-    /// unchanged when no variant is set.
-    pub fn convert_chinese(&self, text: &str) -> String {
-        match self.chinese_variant {
-            Some(v) => zhconv::zhconv(text, v),
-            None => text.to_string(),
         }
     }
 

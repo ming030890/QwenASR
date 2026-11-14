@@ -1,11 +1,4 @@
-//! Text normalization, Traditional->Simplified, alignment, and CER.
-
-use zhconv::{zhconv, Variant};
-
-/// Convert Traditional Cantonese to Simplified (the model's default output script).
-pub fn to_simplified(text: &str) -> String {
-    zhconv(text, Variant::ZhHans)
-}
+//! Script-preserving text normalization, alignment, and CER.
 
 /// Fold fullwidth ASCII (U+FF01..U+FF5E) and ideographic space to halfwidth.
 fn fold_char(c: char) -> char {
@@ -61,12 +54,12 @@ fn is_punct_or_space(c: char) -> bool {
     )
 }
 
-/// Normalize text into a Vec<char> for scoring. Folds fullwidth, T->S, removes
-/// whitespace; if `strip_punct`, also removes punctuation.
+/// Normalize text for scoring without converting Chinese scripts. Folds
+/// fullwidth ASCII and removes whitespace and, optionally, punctuation.
 pub fn normalize(text: &str, strip_punct: bool) -> Vec<char> {
     let folded: String = text.chars().map(fold_char).collect();
-    let simp = to_simplified(&folded);
-    simp.chars()
+    folded
+        .chars()
         .filter(|&c| {
             if c.is_whitespace() {
                 return false;
@@ -188,5 +181,39 @@ where
         edits,
         ref_chars: chars,
         n,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalization_preserves_chinese_script() {
+        assert_eq!(
+            normalize("廣東話，頭髮！", true).iter().collect::<String>(),
+            "廣東話頭髮"
+        );
+        assert_eq!(
+            normalize("广东话，头发！", true).iter().collect::<String>(),
+            "广东话头发"
+        );
+        assert!(cer([("廣東話", "广东话")], true).edits > 0);
+    }
+
+    #[test]
+    fn normalization_keeps_width_spacing_and_punctuation_rules() {
+        assert_eq!(
+            normalize(" Ａ１　廣東話！ ", true)
+                .iter()
+                .collect::<String>(),
+            "A1廣東話"
+        );
+        assert_eq!(
+            normalize(" Ａ１　廣東話！ ", false)
+                .iter()
+                .collect::<String>(),
+            "A1廣東話!"
+        );
     }
 }

@@ -62,9 +62,6 @@ fn usage(prog: &str) {
     eprintln!("  --skip-silence              Drop long silent spans before inference");
     eprintln!("  --prompt <text>            System prompt for biasing");
     eprintln!("  --language <lang>          Force output language");
-    eprintln!("  --traditional [variant]    Convert Simplified->Traditional Chinese output");
-    eprintln!("                             (default zh-Hant; e.g. zh-TW, zh-HK)");
-    eprintln!("  --zh-variant <variant>     Convert output to a Chinese variant (zh-Hant/zh-TW/zh-CN/...)");
     eprintln!("\nAlignment mode (requires ForcedAligner model):");
     eprintln!("  --align <text>             Align transcript to audio (word-level timestamps)");
     eprintln!("  --align-language <lang>    Language for word splitting (default: English)");
@@ -125,7 +122,6 @@ fn main() {
     let mut enc_window_sec: f32 = -1.0;
     let mut prompt_text: Option<String> = None;
     let mut force_language: Option<String> = None;
-    let mut chinese_variant: Option<String> = None;
     let mut past_text_mode: i32 = -1; // -1 auto, 0 off, 1 on
     let mut skip_silence: Option<bool> = None;
     let mut profile = false;
@@ -202,20 +198,6 @@ fn main() {
             "--language" => {
                 i += 1;
                 force_language = args.get(i).cloned();
-            }
-            "--traditional" => {
-                // Optional variant argument; defaults to zh-Hant.
-                if let Some(next) = args.get(i + 1) {
-                    if !next.starts_with('-') {
-                        chinese_variant = Some(next.clone());
-                        i += 1;
-                    }
-                }
-                chinese_variant.get_or_insert_with(|| "zh-Hant".to_string());
-            }
-            "--zh-variant" => {
-                i += 1;
-                chinese_variant = args.get(i).cloned();
             }
             "--align" => {
                 i += 1;
@@ -380,14 +362,6 @@ fn main() {
             std::process::exit(1);
         }
     }
-    if let Some(ref variant) = chinese_variant {
-        if ctx.set_chinese_variant(variant).is_err() {
-            eprintln!("Unsupported Chinese variant: {}", variant);
-            eprintln!("Supported variants: zh-Hant, zh-TW, zh-HK, zh-MO, zh-Hans, zh-CN, zh-SG");
-            std::process::exit(1);
-        }
-    }
-
     // Batch manifest mode: load once, transcribe each WAV path, emit JSONL.
     if let Some(ref mpath) = manifest_path {
         let contents = match std::fs::read_to_string(mpath) {

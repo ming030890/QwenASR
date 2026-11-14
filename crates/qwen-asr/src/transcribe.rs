@@ -373,12 +373,7 @@ fn transcribe_segment(
                     ctx.perf_first_visible_token_ms = elapsed_ms(inference_t0);
                 }
                 if let Some(ref cb) = ctx.token_cb {
-                    let text_to_emit = if ctx.adapter.is_some() {
-                        piece
-                    } else {
-                        ctx.convert_chinese(&piece)
-                    };
-                    cb(&text_to_emit);
+                    cb(&piece);
                 }
             }
 
@@ -548,7 +543,7 @@ pub fn transcribe_audio(ctx: &mut QwenCtx, samples: &[f32]) -> Option<String> {
     // No splitting if segment_sec is 0 or audio fits in one segment
     if ctx.segment_sec <= 0.0 || audio_samples.len() <= target_samples + margin_samples {
         let (text, _) = transcribe_segment(ctx, &audio_samples, &tokenizer, None, inference_t0)?;
-        return Some(ctx.convert_chinese(&text));
+        return Some(text);
     }
 
     // Build split points
@@ -644,23 +639,14 @@ pub fn transcribe_audio(ctx: &mut QwenCtx, samples: &[f32]) -> Option<String> {
 
         if let Some(ref cb) = ctx.token_cb {
             if ctx.past_text_conditioning {
-                let to_emit = if ctx.adapter.is_some() {
-                    seg_text.clone()
-                } else {
-                    ctx.convert_chinese(&seg_text)
-                };
-                cb(&to_emit);
+                cb(&seg_text);
             }
         }
 
         result.push_str(&seg_text);
     }
 
-    if ctx.adapter.is_some() {
-        Some(result)
-    } else {
-        Some(ctx.convert_chinese(&result))
-    }
+    Some(result)
 }
 
 /// Convenience wrapper: load a WAV file and transcribe it.
@@ -689,7 +675,7 @@ pub fn transcribe_stream(ctx: &mut QwenCtx, samples: &[f32]) -> Option<String> {
     let mut state = StreamState::new();
     let _ = stream_push_audio(ctx, samples, &mut state, true)?;
     let text = state.text();
-    Some(ctx.convert_chinese(text.trim()))
+    Some(text.trim().to_string())
 } // ========================================================================
   // Incremental Streaming API
   // ========================================================================
@@ -910,12 +896,7 @@ pub fn stream_push_audio(
                 };
                 if let Some(ref cb) = ctx.token_cb {
                     if let Some(piece) = push_utf8_piece(&mut state.pending_utf8, piece_bytes) {
-                        let text_to_emit = if ctx.adapter.is_some() {
-                            piece
-                        } else {
-                            ctx.convert_chinese(&piece)
-                        };
-                        cb(&text_to_emit);
+                        cb(&piece);
                     }
                 }
                 ctx.perf_text_tokens += 1;
@@ -1460,11 +1441,6 @@ pub fn stream_push_audio(
             }
             Err(_) => String::from_utf8_lossy(&hypothesis_bytes).into_owned(),
         };
-        let hypothesis = if ctx.adapter.is_some() {
-            hypothesis
-        } else {
-            ctx.convert_chinese(&hypothesis)
-        };
 
         // Local Agreement: calculate longest common prefix with previous chunk's hypothesis
         let lcp_len = candidate_tokens
@@ -1535,12 +1511,7 @@ pub fn stream_push_audio(
                 };
                 if let Some(ref cb) = ctx.token_cb {
                     if let Some(piece) = push_utf8_piece(&mut state.pending_utf8, piece_bytes) {
-                        let text_to_emit = if ctx.adapter.is_some() {
-                            piece
-                        } else {
-                            ctx.convert_chinese(&piece)
-                        };
-                        cb(&text_to_emit);
+                        cb(&piece);
                     }
                 }
                 ctx.perf_text_tokens += 1;

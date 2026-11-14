@@ -317,7 +317,6 @@ fn main() {
             std::process::exit(2);
         }
     }
-    ctx.set_chinese_variant("").expect("empty Chinese variant");
     ctx.segment_sec = 0.0;
     let model_load_ms = elapsed_ms(t0);
     let startup_ms = elapsed_ms(process_start);

@@ -149,29 +149,6 @@ pub unsafe extern "C" fn qwen_asr_set_language(
     }
 }
 
-/// Set the output Chinese variant for Simplified->Traditional conversion.
-///
-/// Pass e.g. "zh-Hant", "zh-TW", or "zh-HK" to convert the model's Simplified
-/// output to Traditional Chinese. Empty string, "off", or "none" disables
-/// conversion. Returns 0 on success, -1 on error/unrecognized variant.
-#[no_mangle]
-pub unsafe extern "C" fn qwen_asr_set_chinese_variant(
-    engine: *mut QwenAsrEngine,
-    variant: *const c_char,
-) -> i32 {
-    if engine.is_null() || variant.is_null() {
-        return -1;
-    }
-    let v = match CStr::from_ptr(variant).to_str() {
-        Ok(s) => s,
-        Err(_) => return -1,
-    };
-    match (*engine).ctx.set_chinese_variant(v) {
-        Ok(()) => 0,
-        Err(()) => -1,
-    }
-}
-
 /// Free a string returned by qwen_asr_transcribe_*.
 #[no_mangle]
 pub unsafe extern "C" fn qwen_asr_free_string(s: *mut c_char) {

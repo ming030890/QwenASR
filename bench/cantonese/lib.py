@@ -1,20 +1,11 @@
 """Shared helpers for the Cantonese ASR correction experiment.
 
-Normalization to Simplified Chinese (the model's default output script) and
-character-level CER, reusing the same Levenshtein idea as bench/wer.py.
+Script-preserving normalization and character-level CER, reusing the same
+Levenshtein idea as bench/wer.py.
 """
 import json
 import re
 import unicodedata
-
-import opencc
-
-_t2s = opencc.OpenCC("t2s")  # Traditional -> Simplified
-
-
-def to_simplified(text: str) -> str:
-    return _t2s.convert(text)
-
 
 # Strip everything that isn't a CJK ideograph or alphanumeric for the
 # punctuation-insensitive CER. Keeps Latin letters/digits (some refs mix them).
@@ -25,10 +16,9 @@ _PUNCT_RE = re.compile(
 
 
 def normalize(text: str, strip_punct: bool) -> str:
-    """Normalize for scoring: NFKC (unifies full/half width), T->S, optional
+    """Normalize for scoring: NFKC (unifies full/half width), optional
     punctuation removal, and whitespace removal (CER is computed over chars)."""
     text = unicodedata.normalize("NFKC", text)
-    text = to_simplified(text)
     if strip_punct:
         text = _PUNCT_RE.sub("", text)
     else:

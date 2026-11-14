@@ -24,7 +24,7 @@ VARIANTS = {
     'e2': {'QWEN_EXPERIMENT_CONV_REUSE': '1'},
     'packed': {}, 'e3': {'QWEN_EXPERIMENT_QKV_REUSE': '1'},
 }
-POLICY = dict(language='Cantonese', prompt='', chinese_variant='', segment_sec=0, threads=1)
+POLICY = dict(language='Cantonese', prompt='', segment_sec=0, threads=1)
 
 
 def sha256(path):
