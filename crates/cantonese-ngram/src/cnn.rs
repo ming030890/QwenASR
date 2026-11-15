@@ -59,6 +59,7 @@ struct Weights {
     spellings: Vec<(String, Vec<usize>)>, spelling_index: crate::spelling_index::SpellingIndex, words: HashSet<usize>, embedding: usize, ffn: usize, dilations: Vec<usize>,
     tensors: HashMap<String,Tensor>,
     channel: crate::english_channel::Decoder,
+    swipe_lexicon: crate::swipe::SwipeLexicon,
 }
 static SHARED: OnceLock<Mutex<Weak<Weights>>> = OnceLock::new();
 
@@ -167,9 +168,10 @@ impl CnnLanguageModel {
         let spellings: Vec<_> = spellings.into_iter().collect();
         let spelling_index = crate::spelling_index::SpellingIndex::new(spellings.iter().map(|(w,_)|w.as_str()));
         let channel = crate::english_channel::Decoder::new(&spellings, &meta.english_word_ids);
+        let swipe_lexicon = crate::swipe::SwipeLexicon::new(&spellings, &meta.english_word_ids);
         Ok(Weights {fingerprint:bytes_fingerprint(bytes),tokens:meta.tokens,ids,spellings,spelling_index,words:meta.english_word_ids.into_iter().collect(),
             english:Regex::new(r"^[A-Za-z0-9]+(?:['’\-][A-Za-z0-9]+)*").unwrap(),
-            embedding:meta.embed_dim,ffn:meta.ffn_dim,dilations:meta.dilations,tensors,channel})
+            embedding:meta.embed_dim,ffn:meta.ffn_dim,dilations:meta.dilations,tensors,channel,swipe_lexicon})
     }
     pub fn token(&self,id:usize)->Option<&str>{self.weights.tokens.get(id).map(String::as_str)}
     pub fn token_id(&self,text:&str)->Option<usize>{self.weights.ids.get(text).copied()}
@@ -714,6 +716,149 @@ impl CnnLanguageModel {
             }
         }
         Ok(EnglishSuggestions {candidates:ranked,correction,known,literal_score,apostrophe_evidence})
+    }
+
+    pub fn swipe_suggestions(
+        &mut self,
+        encoder: &crate::swipe::SwipeEncoder,
+        left: &str,
+        points_xyt: &[f32],
+        centers_xy: &[f32],
+        force_cap: bool,
+        caps_lock: bool,
+        auto_cap: bool,
+        cfg: &crate::swipe::SwipeDecodeConfig,
+        limit: usize,
+    ) -> Result<Vec<crate::swipe::SwipeCandidate>, String> {
+        let feats = crate::swipe::SwipeEncoder::featurize(points_xyt, centers_xy)?;
+        let (ctc_logp, start_logp, end_logp) = encoder.forward(&feats)?;
+        self.swipe_suggestions_from_posteriors(
+            left,
+            &ctc_logp,
+            &start_logp,
+            &end_logp,
+            force_cap,
+            caps_lock,
+            auto_cap,
+            cfg,
+            limit,
+        )
+    }
+
+    pub fn swipe_suggestions_from_posteriors(
+        &mut self,
+        left: &str,
+        ctc_logp: &[f32; crate::swipe::NUM_FRAMES * crate::swipe::NUM_CTC_CLASSES],
+        start_logp: &[f32; 26],
+        end_logp: &[f32; 26],
+        force_cap: bool,
+        caps_lock: bool,
+        auto_cap: bool,
+        cfg: &crate::swipe::SwipeDecodeConfig,
+        limit: usize,
+    ) -> Result<Vec<crate::swipe::SwipeCandidate>, String> {
+        let trimmed = left.trim_end();
+        let sentence_start = auto_cap
+            && (trimmed.is_empty()
+                || trimmed.ends_with('.')
+                || trimmed.ends_with('?')
+                || trimmed.ends_with('!')
+                || left.trim_end_matches([' ', '\t']).ends_with('\n'));
+
+        let (context, logp) = if cfg.context_weight > 0.0 {
+            let ctx = self.context(left);
+            let lp = self.log_probabilities(&ctx)?;
+            (Some(ctx), lp)
+        } else {
+            (None, Vec::new())
+        };
+
+        let mut candidates = self.weights.swipe_lexicon.decode(
+            ctc_logp,
+            start_logp,
+            end_logp,
+            cfg,
+            &logp,
+            &self.weights.tokens,
+            sentence_start,
+            force_cap,
+            caps_lock,
+            limit.max(8),
+        );
+
+        // Contextual apostrophe disambiguation for ambiguous bare/contraction pairs
+        // (e.g. its/it's, were/we're, well/we'll) using the calibrated byte-fallback policy.
+        if let (Some(base_ctx), Some(top)) = (context, candidates.first().cloned()) {
+            let bare: String = top
+                .word
+                .bytes()
+                .filter(|b| b.is_ascii_alphabetic())
+                .map(|b| b.to_ascii_lowercase() as char)
+                .collect();
+            let literal_score = self
+                .weights
+                .spellings
+                .binary_search_by(|(w, _)| w.as_str().cmp(&bare))
+                .ok()
+                .and_then(|idx| {
+                    self.weights.spellings[idx]
+                        .1
+                        .iter()
+                        .map(|&id| logp[id])
+                        .max_by(f32::total_cmp)
+                });
+            let forms: Vec<_> = crate::cnn_spelling::apostrophe_forms(&bare)
+                .filter(|f| f.bare_count > 0)
+                .collect();
+            for form in forms {
+                let ids = self.tokenize_with_units(&form.word).0;
+                let mut step_ctx = base_ctx.clone();
+                let mut seq_score = 0.0f32;
+                for &id in &ids {
+                    seq_score += self.log_probabilities(&step_ctx)?[id];
+                    step_ctx.rotate_left(1);
+                    step_ctx[31] = id;
+                }
+                let lit = literal_score.unwrap_or(seq_score);
+                let features = [
+                    (seq_score - lit) as f64,
+                    (seq_score - lit) as f64,
+                    (form.count as f64).ln_1p() - (form.bare_count as f64).ln_1p(),
+                ];
+                if crate::cnn_spelling::accept_apostrophe(features) {
+                    let formatted = crate::swipe::format_swipe_surface(
+                        &form.word,
+                        &[],
+                        &logp,
+                        &self.weights.tokens,
+                        sentence_start,
+                        force_cap,
+                        caps_lock,
+                    );
+                    if let Some(pos) = candidates.iter().position(|c| c.word.eq_ignore_ascii_case(&formatted)) {
+                        if pos > 0 {
+                            let mut promoted = candidates.remove(pos);
+                            promoted.score = candidates[0].score + 0.05;
+                            candidates.insert(0, promoted);
+                        }
+                    } else {
+                        candidates.insert(
+                            0,
+                            crate::swipe::SwipeCandidate {
+                                word: formatted,
+                                score: top.score + 0.05,
+                                acoustic_score: top.acoustic_score,
+                                lm_score: top.lm_score + 0.05,
+                            },
+                        );
+                    }
+                    break;
+                }
+            }
+        }
+
+        candidates.truncate(limit);
+        Ok(candidates)
     }
     fn suggest(&mut self,left:&str,prefix:&str,limit:usize,english_only:bool)->Result<Vec<crate::TokenPrediction>,String> {
         let ids=self.context(left);

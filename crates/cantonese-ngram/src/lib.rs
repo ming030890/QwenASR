@@ -8,6 +8,7 @@ mod cnn_spelling;
 mod spelling_index;
 mod english_channel;
 pub mod touch;
+pub mod swipe;
 pub mod hwr;
 pub mod hybrid;
 #[cfg(feature = "android")]
@@ -91,7 +92,7 @@ fn dot16(q: &[i16], x: &[f32]) -> f32 {
     #[cfg(not(target_arch = "aarch64"))]
     {q.iter().zip(x).map(|(&a,&b)|a as f32*b).sum()}
 }
-fn dot(q: &[i8], x: &[f32]) -> f32 {
+pub(crate) fn dot(q: &[i8], x: &[f32]) -> f32 {
     #[cfg(target_arch = "aarch64")]
     unsafe {
         use std::arch::aarch64::*;

@@ -5,7 +5,7 @@ use crate::{
     NeuralLanguageModel,
 };
 use jni::{
-    objects::{JByteArray, JClass, JString},
+    objects::{JByteArray, JClass, JFloatArray, JString},
     sys::{jint, jlong, jobject, jstring},
     JNIEnv,
 };
@@ -164,6 +164,73 @@ pub extern "system" fn Java_com_madeinhk_cantonesevoicekeyboard_english_SharedLm
     match result {
         Ok(json)=>env.new_string(json).map(|s|s.into_raw()).unwrap_or(std::ptr::null_mut()),
         Err(error)=>{let _=env.throw_new("java/lang/IllegalStateException",error);std::ptr::null_mut()}
+    }
+}
+
+/// Screen-invariant English swipe decoding fused with the shared CNN language model.
+/// `shift_mode`: 0 = Lower (auto-cap on), 1 = Shifted, 2 = CapsLock, 3 = Lower (auto-cap off).
+#[no_mangle]
+pub extern "system" fn Java_com_madeinhk_cantonesevoicekeyboard_english_SharedLmEnglishEngine_nativeSwipe(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    left: JString,
+    centers: JFloatArray,
+    points: JFloatArray,
+    shift_mode: jint,
+) -> jstring {
+    let result = (|| -> Result<String, String> {
+        let left: String = env.get_string(&left).map_err(|e| e.to_string())?.into();
+        let centers_len = env.get_array_length(&centers).map_err(|e| e.to_string())? as usize;
+        if centers_len != 52 {
+            return Err(format!("Expected 52 key center floats, got {centers_len}"));
+        }
+        let points_len = env.get_array_length(&points).map_err(|e| e.to_string())? as usize;
+        if points_len < 6 || points_len % 3 != 0 || points_len > 3 * 4096 {
+            return Err(format!("Invalid swipe point buffer length: {points_len}"));
+        }
+        let mut centers_buf = vec![0f32; centers_len];
+        env.get_float_array_region(&centers, 0, &mut centers_buf)
+            .map_err(|e| e.to_string())?;
+        let mut points_buf = vec![0f32; points_len];
+        env.get_float_array_region(&points, 0, &mut points_buf)
+            .map_err(|e| e.to_string())?;
+
+        let encoder = crate::swipe::SwipeEncoder::embedded()?;
+        let engine = engines()
+            .lock()
+            .map_err(|_| "Registry poisoned")?
+            .get(&handle)
+            .cloned()
+            .ok_or("Closed shared engine")?;
+        let mut engine = engine.english.lock().map_err(|_| "Shared engine poisoned")?;
+        let model = engine.neural.as_mut().ok_or("Shared model missing")?;
+        let force_cap = shift_mode == 1;
+        let caps_lock = shift_mode == 2;
+        let auto_cap = shift_mode != 3;
+        let cfg = crate::swipe::SwipeDecodeConfig::default();
+        let candidates = model.swipe_suggestions(
+            &encoder,
+            &left,
+            &points_buf,
+            &centers_buf,
+            force_cap,
+            caps_lock,
+            auto_cap,
+            &cfg,
+            8,
+        )?;
+        serde_json::to_string(&candidates).map_err(|e| e.to_string())
+    })();
+    match result {
+        Ok(json) => env
+            .new_string(json)
+            .map(|s| s.into_raw())
+            .unwrap_or(std::ptr::null_mut()),
+        Err(error) => {
+            let _ = env.throw_new("java/lang/IllegalStateException", error);
+            std::ptr::null_mut()
+        }
     }
 }
 

@@ -23,6 +23,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/english_valid_words.txt");
     println!("cargo:rerun-if-changed=src/english_channel_data/lexicon.tsv");
     println!("cargo:rerun-if-changed=src/english_channel_data/priors.tsv");
+    println!("cargo:rerun-if-changed=src/english_swipe.bin");
 
     let out_dir = env::var("OUT_DIR").unwrap();
     let out = Path::new(&out_dir);

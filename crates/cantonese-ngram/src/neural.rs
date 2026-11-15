@@ -135,6 +135,23 @@ impl NeuralLanguageModel {
     pub fn english_suggestions_with_touch(&mut self,left:&str,typed:&str,limit:usize,touch:Option<&crate::touch::TouchScorer>)->Result<crate::cnn::EnglishSuggestions,String> {
         match self {Self::Cnn(m)=>m.english_suggestions_with_touch(left,typed,limit,touch),_=>Err("Shared CNN required for spelling suggestions".into())}
     }
+    pub fn swipe_suggestions(
+        &mut self,
+        encoder: &crate::swipe::SwipeEncoder,
+        left: &str,
+        points_xyt: &[f32],
+        centers_xy: &[f32],
+        force_cap: bool,
+        caps_lock: bool,
+        auto_cap: bool,
+        cfg: &crate::swipe::SwipeDecodeConfig,
+        limit: usize,
+    ) -> Result<Vec<crate::swipe::SwipeCandidate>, String> {
+        match self {
+            Self::Cnn(m) => m.swipe_suggestions(encoder, left, points_xyt, centers_xy, force_cap, caps_lock, auto_cap, cfg, limit),
+            _ => Err("Shared CNN required for swipe suggestions".into()),
+        }
+    }
     pub fn log_probabilities_for_many(&mut self, requests: &[(Vec<usize>,Vec<usize>)]) -> Result<Vec<Vec<f32>>,String> {
         if let Self::Cnn(model)=self { return model.log_probabilities_for_many(requests); }
         requests.iter().map(|(ids,targets)|self.log_probabilities_for(ids,targets)).collect()
