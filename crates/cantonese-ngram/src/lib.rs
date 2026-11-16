@@ -4,6 +4,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 pub mod counts;
 pub mod cnn;
+pub mod kblm;
 mod cnn_spelling;
 mod spelling_index;
 mod english_channel;

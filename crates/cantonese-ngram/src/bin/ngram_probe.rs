@@ -37,9 +37,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         cantonese_engine::touch::TouchModel::from_json(&std::fs::read_to_string(path).map_err(|e|e.to_string())?)
     }).transpose().map_err(io::Error::other)?;
     if no_bos {
-        if let NeuralLanguageModel::Cnn(model)=&mut lm {model.set_include_bos(false);}
+        lm.set_include_bos(false);
         if let Some(model)=quick.as_mut().and_then(|q|q.lm.neural.as_mut()) {
-            if let NeuralLanguageModel::Cnn(model)=model {model.set_include_bos(false);}
+            model.set_include_bos(false);
         }
     }
     for line in io::stdin().lock().lines() {
@@ -104,11 +104,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .collect();
             if x["distribution"].as_bool().unwrap_or(false) {
                 let scores = lm.log_probabilities(&ids).map_err(io::Error::other)?;
+                let eng_mass = lm.english_log_mass(&scores);
                 let probabilities: Vec<_> = targets.iter().map(|&id| if id<lm.vocabulary_size() { scores[id] } else { -1e4 }).collect();
                 let mut order: Vec<_> = (0..scores.len()).collect();
                 order.sort_unstable_by(|&a,&b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
                 let top3: Vec<_> = order.iter().take(3).copied().collect();
-                serde_json::json!({"context_ids":ids,"log_probs":probabilities,"top3":top3})
+                serde_json::json!({"context_ids":ids,"log_probs":probabilities,"englishLogMass":eng_mass,"top3":top3})
             } else {
                 let scores = lm.scores(&ids, &targets).map_err(io::Error::other)?;
                 serde_json::json!({"context_ids":ids,"scores":scores})

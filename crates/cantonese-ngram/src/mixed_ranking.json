@@ -1,9 +1,9 @@
 {
   "weights": [
-    0.44879913040890423,
-    0.2720426806054438,
-    0.10338054821321122,
-    -2.7042952978573935
+    0.4403226347538604,
+    0.07744289908825146,
+    0.21151336168871115,
+    -2.7526418772745744
   ],
   "features": [
     "sequence_log_probability",
@@ -11,8 +11,8 @@
     "cohesion_log_probability",
     "english_key_edit_distance"
   ],
-  "model_sha256": "dc1fa55ec341067cd752e1ee799cbb255e42d4e96eb17dd7a149da7d17f2d8e1",
-  "cohort_sha256": "1166a375f244134b06593820c5b7ce6a5469f37c87ecbe09a1a4c6233da9c9db",
+  "model_sha256": "4764a0581b1462c6cd50d133d0cb21bc6f0543966238797c97bab598f8fc0d0b",
+  "cohort_sha256": "54d71e0adb493d470e2a4eb43639e623e1f792bb7a73c6313d3bbf698e2214fe",
   "seed": "mixed-ranking-20261021-v1",
   "fit_rows": 150,
   "scope": "SSD TRAIN-derived phrases and natural English contexts; group-disjoint calibration; developmental, not an untouched test"

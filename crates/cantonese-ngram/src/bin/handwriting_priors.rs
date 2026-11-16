@@ -23,6 +23,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         unigram: 0.,
         bigram: 0.,
         neural: 1.,
+        neural_empty: None,
     })
     .map_err(io::Error::other)?;
     if let Some(path) = args.get(4) {

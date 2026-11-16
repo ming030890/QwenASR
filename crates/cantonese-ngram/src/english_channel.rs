@@ -133,6 +133,9 @@ impl Decoder {
         while cache.len()>256 {cache.pop_front();}
         Ok(result)
     }
+    pub fn english_log_mass(&self, logp: &[f32]) -> f64 {
+        logsum(self.english_ids.iter().map(|&i| logp[i] as f64))
+    }
     pub fn correction(&self,left:&str,input:&str,logp:&[f32])->Result<Option<String>,String> {
         // Mixed-language contexts retain their separately calibrated decoder.
         if left.trim().is_empty() || left.chars().any(|c|matches!(c,'\u{3400}'..='\u{9fff}'|'\u{20000}'..='\u{323af}')) ||

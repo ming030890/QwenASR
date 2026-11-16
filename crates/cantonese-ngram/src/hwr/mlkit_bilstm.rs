@@ -908,7 +908,7 @@ mod tests {
         let mut scores = vec![-1.0;3];
         recognizer.fuse_language_model(&mut scores,Some(0));
         assert_eq!(scores,vec![-2.0,-3.0,-4.0]);
-        recognizer.set_fusion_weights(crate::hybrid::FusionWeights {unigram:0.0,bigram:2.0,neural:0.0})?;
+        recognizer.set_fusion_weights(crate::hybrid::FusionWeights {unigram:0.0,bigram:2.0,neural:0.0,neural_empty:None})?;
         recognizer.set_language_context("我".into(),String::new());
         let mut scores = vec![-1.0;3];
         recognizer.fuse_language_model(&mut scores,None);

@@ -1,15 +1,15 @@
 //! Actual-bundle smoke checks for sharing and incremental invalidation.
-use cantonese_engine::cnn::CnnLanguageModel;
+use cantonese_engine::NeuralLanguageModel;
 fn main()->Result<(),Box<dyn std::error::Error>> {
     let raw=std::fs::read(std::env::args().nth(1).ok_or("model path required")?)?;
-    let mut cached=CnnLanguageModel::from_bytes(&raw)?;
-    let other=CnnLanguageModel::from_bytes(&raw)?;
+    let mut cached=NeuralLanguageModel::from_bytes(&raw)?;
+    let other=NeuralLanguageModel::from_bytes(&raw)?;
     assert!(cached.shares_weights(&other));
     let targets:Vec<_>=(8..264).collect();
     let mut max=0f32;
     for text in ["", "可", "可以", "可以 Hello", "可以 Hello world", "我可以", "I will check tomorrow", "I will check today", &"我可以".repeat(30)] {
-        let mut fresh=CnnLanguageModel::from_bytes(&raw)?;
-        let ctx=cached.context(text);
+        let mut fresh=NeuralLanguageModel::from_bytes(&raw)?;
+        let ctx=cached.context(text, "");
         let actual=cached.scores(&ctx,&targets)?;
         let expected=fresh.scores(&ctx,&targets)?;
         for (a,b) in actual.iter().zip(expected) {max=max.max((a-b).abs());}

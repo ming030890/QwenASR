@@ -1,7 +1,7 @@
 {
-  "model_sha256": "dc1fa55ec341067cd752e1ee799cbb255e42d4e96eb17dd7a149da7d17f2d8e1",
-  "english_log_mass": -1.157308578491211,
-  "total_frequency": 9247210.0,
+  "model_sha256": "4764a0581b1462c6cd50d133d0cb21bc6f0543966238797c97bab598f8fc0d0b",
+  "english_log_mass": -1.796613503051233,
+  "total_frequency": 9561630.7,
   "words": 169575,
   "schema": "english-noisy-channel-v1"
 }

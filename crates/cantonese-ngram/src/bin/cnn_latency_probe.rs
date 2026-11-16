@@ -1,14 +1,14 @@
-//! Decompose a fresh CNN context projection, full output projection and softmax.
-use cantonese_engine::cnn::CnnLanguageModel;
+//! Decompose a fresh shared LM context projection, full output projection and softmax.
+use cantonese_engine::NeuralLanguageModel;
 fn main() -> Result<(), String> {
     let args: Vec<_> = std::env::args().collect();
     let bytes = std::fs::read(&args[1]).map_err(|e| e.to_string())?;
-    let owner = CnnLanguageModel::from_bytes(&bytes)?;
+    let owner = NeuralLanguageModel::from_bytes(&bytes)?;
     for left in ["", "今日返工之後", "I went to the shops after work and then came home to see "] {
         let mut rows = vec![];
         for _ in 0..8 {
-            let mut model = CnnLanguageModel::from_bytes(&bytes)?;
-            let ids = model.context(left);
+            let mut model = NeuralLanguageModel::from_bytes(&bytes)?;
+            let ids = model.context(left, "");
             let _vocabulary = owner.vocabulary_size();
             let t = std::time::Instant::now();
             model.scores(&ids, &[8])?;

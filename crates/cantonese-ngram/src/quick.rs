@@ -24,7 +24,45 @@ const MAX_PHRASE_BEAM: usize = 16;
 const MAX_ONE_RADICAL_BEAM: usize = 4;
 const MAX_TWO_RADICAL_BEAM: usize = 2;
 const MAX_SEGMENT_CANDIDATES: usize = 32;
-const EXTRA_RADICAL_PENALTY: f32 = 1.5;
+const EXTRA_RADICAL_PENALTY: f32 = 1.50;
+const START2_EXPAND_CAP: usize = 16;
+const EVEN_EXPAND_CAP: usize = 12;
+
+#[derive(Clone, Copy)]
+struct QuickTuningParams {
+    char_count_prune_delta: f32,
+    global_prune_delta: f32,
+    prefix_prune_delta: f32,
+    min_step_transition_score: f32,
+    extra_radical_penalty: f32,
+    start2_expand_cap: usize,
+    even_expand_cap: usize,
+    commit_prob_min: f32,
+    commit_support_min: f32,
+}
+
+fn quick_params() -> &'static QuickTuningParams {
+    static PARAMS: std::sync::OnceLock<QuickTuningParams> = std::sync::OnceLock::new();
+    PARAMS.get_or_init(|| {
+        let env_f32 = |k: &str, d: f32| {
+            std::env::var(k).ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(d)
+        };
+        let env_usize = |k: &str, d: usize| {
+            std::env::var(k).ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(d)
+        };
+        QuickTuningParams {
+            char_count_prune_delta: env_f32("KBLM_QUICK_CHAR_PRUNE", CHAR_COUNT_PRUNE_DELTA),
+            global_prune_delta: env_f32("KBLM_QUICK_GLOBAL_PRUNE", GLOBAL_PRUNE_DELTA),
+            prefix_prune_delta: env_f32("KBLM_QUICK_PREFIX_PRUNE", PREFIX_PRUNE_DELTA),
+            min_step_transition_score: env_f32("KBLM_QUICK_MIN_STEP", MIN_STEP_TRANSITION_SCORE),
+            extra_radical_penalty: env_f32("KBLM_QUICK_RADICAL_PENALTY", EXTRA_RADICAL_PENALTY),
+            start2_expand_cap: env_usize("KBLM_QUICK_START2_CAP", START2_EXPAND_CAP),
+            even_expand_cap: env_usize("KBLM_QUICK_EVEN_CAP", EVEN_EXPAND_CAP),
+            commit_prob_min: env_f32("KBLM_QUICK_COMMIT_PROB", 0.95),
+            commit_support_min: env_f32("KBLM_QUICK_COMMIT_SUPPORT", 0.02),
+        }
+    })
+}
 
 /// Relative LM evidence for the two input interpretations, not a trained language classifier.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -37,7 +75,8 @@ pub struct QuickLanguageEvidence {
 }
 impl QuickLanguageEvidence {
     pub fn should_commit_chinese(&self) -> bool {
-        self.chinese_probability >= 0.95 && self.chinese_support >= 0.02
+        let p = quick_params();
+        self.chinese_probability >= p.commit_prob_min && self.chinese_support >= p.commit_support_min
     }
 }
 
@@ -273,6 +312,7 @@ impl QuickEngine {
         // Each position considers both a root code and a two-letter Quick code.
         // Keep separate beams by character count so root-only and two-key
         // segmentations remain available for the complete composition.
+        let qp = quick_params();
         for end in cache.positions.len()..=code.len() {
             crate::suggestion_request::check()?;
             let min_radicals = end & 1;
@@ -283,14 +323,14 @@ impl QuickEngine {
                 let expand_cap = if start == 0 {
                     1
                 } else if start == 2 {
-                    10
+                    qp.start2_expand_cap
                 } else if start & 1 == 0 {
-                    8
+                    qp.even_expand_cap
                 } else {
                     4
                 };
                 let prefixes:Vec<_>=cache.positions[start].iter().filter(|prefix|
-                    prefix.characters==0 || prefix.score>=best_prefix_score-PREFIX_PRUNE_DELTA)
+                    prefix.characters==0 || prefix.score>=best_prefix_score-qp.prefix_prune_delta)
                     .take(expand_cap).collect();
                 let contexts:Vec<_>=prefixes.iter().map(|p|format!("{left}{}",p.text)).collect();
                 let all_scores=sequence_scores_many(&mut self.lm,&mut self.distribution_cache,&contexts,right,source)?;
@@ -302,7 +342,7 @@ impl QuickEngine {
                     for index in matching {
                         let text=&source[index];let score=scores[index];
                         // Skip impossible / unsupported transitions with negligible probability
-                        if !score.is_finite() || (prefix.characters > 0 && score < MIN_STEP_TRANSITION_SCORE) {
+                        if !score.is_finite() || (prefix.characters > 0 && score < qp.min_step_transition_score) {
                             continue;
                         }
                         let characters = prefix.characters + 1;
@@ -311,7 +351,7 @@ impl QuickEngine {
                         let joint = prefix.joint + score;
                         paths.push(Phrase {
                             text: format!("{}{text}", prefix.text),
-                            score: joint - extra_radicals * EXTRA_RADICAL_PENALTY,
+                            score: joint - extra_radicals * qp.extra_radical_penalty,
                             joint,
                             characters,
                         });
@@ -335,7 +375,7 @@ impl QuickEngine {
             paths.retain(|p| {
                 // Prune paths with negligible relative probability compared to top paths
                 let char_best = best_by_chars[p.characters];
-                if p.score < char_best - CHAR_COUNT_PRUNE_DELTA || p.score < global_best - GLOBAL_PRUNE_DELTA {
+                if p.score < char_best - qp.char_count_prune_delta || p.score < global_best - qp.global_prune_delta {
                     return false;
                 }
                 let radicals = (2 * p.characters).saturating_sub(end);
@@ -500,7 +540,7 @@ pub fn rank_mixed(lm: &mut HybridLanguageModel, left: &str, right: &str, candida
 // matches would give a one-letter root with one match an unfair probability of 1.
 fn sequence_scores_many(lm:&mut HybridLanguageModel, distribution_cache:&mut Option<(Vec<usize>,Vec<f32>)>,
     contexts:&[String],right:&str,source:&[String])->Result<Vec<Vec<f32>>,String> {
-    if matches!(lm.neural,Some(crate::NeuralLanguageModel::Cnn(_))) {
+    if matches!(lm.neural,Some(crate::NeuralLanguageModel::Cnn(_) | crate::NeuralLanguageModel::Kblm(_))) {
         let neural=lm.neural.as_mut().unwrap();
         let ids_by_candidate:Vec<_>=source.iter().map(|text|neural.token_id(text)).collect();
         let targets:Vec<_>=ids_by_candidate.iter().filter_map(|&id|id).collect();
@@ -524,7 +564,7 @@ fn sequence_scores(
     if lm.mode(left, right) == Mode::Neural {
         let neural = lm.neural.as_mut().unwrap();
         let ids = neural.context(left, right);
-        if matches!(neural, crate::NeuralLanguageModel::Cnn(_)) {
+        if matches!(neural, crate::NeuralLanguageModel::Cnn(_) | crate::NeuralLanguageModel::Kblm(_)) {
             let ids_by_candidate: Vec<_> = source.iter().map(|text| neural.token_id(text)).collect();
             let targets: Vec<_> = ids_by_candidate.iter().filter_map(|&id| id).collect();
             let scores = neural.log_probabilities_for(&ids, &targets)?;

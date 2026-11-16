@@ -11,6 +11,13 @@ pub const FEATURE_DIM: usize = 60;
 pub const NUM_CTC_CLASSES: usize = 27;
 pub const BLANK_IDX: usize = 26;
 
+fn default_ctx_gain_min() -> f32 {
+    -6.0
+}
+fn default_ctx_gain_max() -> f32 {
+    8.0
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct SwipeDecodeConfig {
     pub beam_size: usize,
@@ -20,18 +27,24 @@ pub struct SwipeDecodeConfig {
     pub unigram_weight: f32,
     pub context_weight: f32,
     pub length_bonus: f32,
+    #[serde(default = "default_ctx_gain_min")]
+    pub ctx_gain_min: f32,
+    #[serde(default = "default_ctx_gain_max")]
+    pub ctx_gain_max: f32,
 }
 
 impl Default for SwipeDecodeConfig {
     fn default() -> Self {
         Self {
             beam_size: 48,
-            start_weight: 0.50,
-            end_weight: 0.50,
-            lookahead_weight: 0.20,
-            unigram_weight: 0.55,
-            context_weight: 1.15,
-            length_bonus: 0.38,
+            start_weight: 0.5000,
+            end_weight: 0.3800,
+            lookahead_weight: 0.2400,
+            unigram_weight: 0.5000,
+            context_weight: 0.9000,
+            length_bonus: 0.4700,
+            ctx_gain_min: -6.00,
+            ctx_gain_max: 8.00,
         }
     }
 }
@@ -878,6 +891,7 @@ impl SwipeLexicon {
         cfg: &SwipeDecodeConfig,
         cnn_logp: &[f32],
         tokens: &[String],
+        mid_sentence_case_ok: &[bool],
         sentence_start: bool,
         force_cap: bool,
         caps_lock: bool,
@@ -1002,7 +1016,7 @@ impl SwipeLexicon {
                     } else {
                         ctx_gain = (log_pw - eng_mass) - w.log_unigram;
                     }
-                    ctx_gain = ctx_gain.clamp(-6.0, 8.0);
+                    ctx_gain = ctx_gain.clamp(cfg.ctx_gain_min, cfg.ctx_gain_max);
                 }
                 let lm_score = cfg.unigram_weight * w.log_unigram + cfg.context_weight * ctx_gain;
                 let surface = format_swipe_surface(
@@ -1010,6 +1024,7 @@ impl SwipeLexicon {
                     &w.cnn_ids,
                     cnn_logp,
                     tokens,
+                    mid_sentence_case_ok,
                     sentence_start,
                     force_cap,
                     caps_lock,
@@ -1042,6 +1057,7 @@ pub(crate) fn format_swipe_surface(
     cnn_ids: &[usize],
     cnn_logp: &[f32],
     tokens: &[String],
+    mid_sentence_case_ok: &[bool],
     sentence_start: bool,
     force_cap: bool,
     caps_lock: bool,
@@ -1067,6 +1083,9 @@ pub(crate) fn format_swipe_surface(
             .filter(|&id| {
                 if force_cap || sentence_start {
                     return true;
+                }
+                if let Some(&ok) = mid_sentence_case_ok.get(id) {
+                    return ok;
                 }
                 let Some(lid) = lower_id else {
                     return true;

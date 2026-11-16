@@ -1,7 +1,7 @@
 //! End-to-end evaluation, dev hyperparameter calibration, and latency benchmark
-//! for English swipe typing (`SwipeEncoder` + `SwipeLexicon` + `CnnLanguageModel`).
+//! for English swipe typing (`SwipeEncoder` + `SwipeLexicon` + `NeuralLanguageModel`).
 
-use cantonese_engine::cnn::CnnLanguageModel;
+use cantonese_engine::NeuralLanguageModel;
 use cantonese_engine::swipe::{
     SwipeDecodeConfig, SwipeEncoder, NUM_CTC_CLASSES, NUM_FRAMES,
 };
@@ -225,7 +225,7 @@ fn eval_split(
     name: &str,
     samples: &[EvalSample],
     encoder: &SwipeEncoder,
-    lm: &mut CnnLanguageModel,
+    lm: &mut NeuralLanguageModel,
     cfg: &SwipeDecodeConfig,
 ) {
     let mut iso_cfg = *cfg;
@@ -374,100 +374,277 @@ fn eval_split(
 fn tune_on_dev(
     samples: &[EvalSample],
     encoder: &SwipeEncoder,
-    lm: &mut CnnLanguageModel,
+    lm: &mut NeuralLanguageModel,
 ) -> SwipeDecodeConfig {
-    println!("Precomputing encoder posteriors on {} dev samples for calibration...", samples.len());
+    println!("Precomputing encoder posteriors + LM logp on {} dev samples for calibration...", samples.len());
     struct Cached {
         ctc: [f32; NUM_FRAMES * NUM_CTC_CLASSES],
         start: [f32; 26],
         end: [f32; 26],
         left: String,
         lower: String,
+        surface: String,
+        logp: std::sync::Arc<Vec<f32>>,
     }
+    let mut ctx_cache: std::collections::HashMap<String, std::sync::Arc<Vec<f32>>> =
+        std::collections::HashMap::new();
     let mut cached = Vec::with_capacity(samples.len());
     for s in samples {
         let feats = SwipeEncoder::featurize(&s.points_xyt, &s.centers_xy).unwrap();
         let (ctc, start, end) = encoder.forward(&feats).unwrap();
+        let logp = if let Some(existing) = ctx_cache.get(&s.left) {
+            std::sync::Arc::clone(existing)
+        } else {
+            let ctx = lm.context(&s.left, "");
+            let lp = std::sync::Arc::new(lm.log_probabilities(&ctx).unwrap());
+            ctx_cache.insert(s.left.clone(), std::sync::Arc::clone(&lp));
+            lp
+        };
         cached.push(Cached {
             ctc,
             start,
             end,
             left: s.left.clone(),
             lower: s.lower.clone(),
+            surface: s.surface.clone(),
+            logp,
         });
     }
+    println!("Cached {} samples ({} unique left contexts).", cached.len(), ctx_cache.len());
 
-    let mut best_cfg = SwipeDecodeConfig::default();
-    let mut best_hits = 0usize;
-
-    let grid = [
-        (0.25f32, 0.85f32, 0.50f32, 0.50f32, 0.15f32),
-        (0.25f32, 1.00f32, 0.50f32, 0.50f32, 0.25f32),
-        (0.35f32, 0.85f32, 0.50f32, 0.50f32, 0.20f32),
-        (0.35f32, 1.00f32, 0.50f32, 0.50f32, 0.25f32),
-        (0.35f32, 1.15f32, 0.50f32, 0.50f32, 0.25f32),
-        (0.45f32, 1.00f32, 0.50f32, 0.50f32, 0.15f32),
-        (0.45f32, 1.00f32, 0.50f32, 0.50f32, 0.28f32),
-        (0.45f32, 1.15f32, 0.50f32, 0.50f32, 0.28f32),
-        (0.55f32, 1.00f32, 0.50f32, 0.50f32, 0.12f32),
-        (0.55f32, 1.00f32, 0.50f32, 0.50f32, 0.25f32),
-        (0.55f32, 1.15f32, 0.50f32, 0.50f32, 0.25f32),
-        (0.55f32, 1.15f32, 0.50f32, 0.50f32, 0.38f32),
-    ];
-
-    for (uni_w, ctx_w, st_w, en_w, len_b) in grid {
-        let cfg = SwipeDecodeConfig {
-            beam_size: 48,
-            start_weight: st_w,
-            end_weight: en_w,
-            lookahead_weight: 0.20,
-            unigram_weight: uni_w,
-            context_weight: ctx_w,
-            length_bonus: len_b,
-        };
-        let mut hits = 0usize;
+    let eval_cfg = |cfg: &SwipeDecodeConfig, lm_ref: &mut NeuralLanguageModel| -> (usize, usize, usize) {
+        let mut ctx_hits = 0usize;
+        let mut exact_hits = 0usize;
+        let mut top3_hits = 0usize;
         for c in &cached {
-            let cands = lm
-                .swipe_suggestions_from_posteriors(
+            let cands = lm_ref
+                .swipe_suggestions_from_cached_logp(
                     &c.left,
+                    Some(&c.logp),
                     &c.ctc,
                     &c.start,
                     &c.end,
                     false,
                     false,
                     true,
-                    &cfg,
+                    cfg,
                     3,
                 )
                 .unwrap();
-            if cands
-                .first()
-                .is_some_and(|top| top.word.eq_ignore_ascii_case(&c.lower))
-            {
-                hits += 1;
+            if let Some(top) = cands.first() {
+                if top.word.eq_ignore_ascii_case(&c.lower) {
+                    ctx_hits += 1;
+                }
+                if top.word == c.surface {
+                    exact_hits += 1;
+                }
+            }
+            if cands.iter().take(3).any(|cand| cand.word.eq_ignore_ascii_case(&c.lower)) {
+                top3_hits += 1;
             }
         }
-        println!(
-            "  [dev grid] uni={:.2} ctx={:.2} start={:.2} end={:.2} len={:.2} -> Top-1 = {:.2}% ({}/{})",
-            uni_w,
-            ctx_w,
-            st_w,
-            en_w,
-            len_b,
-            100.0 * hits as f64 / cached.len() as f64,
-            hits,
-            cached.len()
-        );
-        if hits > best_hits {
-            best_hits = hits;
-            best_cfg = cfg;
+        (ctx_hits, exact_hits, top3_hits)
+    };
+
+    let mut best_cfg = SwipeDecodeConfig::default();
+    let mut best_score = eval_cfg(&best_cfg, lm);
+    println!(
+        "  [baseline default] uni={:.2} ctx={:.2} len={:.2} st={:.2} en={:.2} lk={:.2} clamp=[{:.1},{:.1}] -> Top-1={:.2}% ({}/{}) Exact={:.2}%",
+        best_cfg.unigram_weight,
+        best_cfg.context_weight,
+        best_cfg.length_bonus,
+        best_cfg.start_weight,
+        best_cfg.end_weight,
+        best_cfg.lookahead_weight,
+        best_cfg.ctx_gain_min,
+        best_cfg.ctx_gain_max,
+        100.0 * best_score.0 as f64 / cached.len() as f64,
+        best_score.0,
+        cached.len(),
+        100.0 * best_score.1 as f64 / cached.len() as f64,
+    );
+
+    // Stage 1: Coarse joint grid over LM fusion weights (unigram_weight, context_weight, length_bonus)
+    for &uni_w in &[0.38f32, 0.46, 0.54, 0.62] {
+        for &ctx_w in &[0.90f32, 1.05, 1.20, 1.35, 1.50] {
+            for &len_b in &[0.28f32, 0.36, 0.44] {
+                let cfg = SwipeDecodeConfig {
+                    unigram_weight: uni_w,
+                    context_weight: ctx_w,
+                    length_bonus: len_b,
+                    ..best_cfg
+                };
+                if !passes_multi_device_invariance(encoder, lm, &cfg) {
+                    continue;
+                }
+                let sc = eval_cfg(&cfg, lm);
+                if sc > best_score {
+                    best_score = sc;
+                    best_cfg = cfg;
+                    println!(
+                        "  [stage1 new best] uni={:.2} ctx={:.2} len={:.2} -> Top-1={:.2}% ({}/{}) Exact={:.2}% Top-3={:.2}%",
+                        cfg.unigram_weight,
+                        cfg.context_weight,
+                        cfg.length_bonus,
+                        100.0 * sc.0 as f64 / cached.len() as f64,
+                        sc.0,
+                        cached.len(),
+                        100.0 * sc.1 as f64 / cached.len() as f64,
+                        100.0 * sc.2 as f64 / cached.len() as f64,
+                    );
+                }
+            }
         }
     }
+
+    // Stage 2: Coordinate refinement over start_weight, end_weight, lookahead_weight, ctx_gain_clamp, and fine LM step
+    for &st_w in &[0.38f32, 0.45, 0.50, 0.55, 0.62] {
+        for &en_w in &[0.38f32, 0.45, 0.50, 0.55, 0.62] {
+            let cfg = SwipeDecodeConfig {
+                start_weight: st_w,
+                end_weight: en_w,
+                ..best_cfg
+            };
+            if !passes_multi_device_invariance(encoder, lm, &cfg) {
+                continue;
+            }
+            let sc = eval_cfg(&cfg, lm);
+            if sc > best_score {
+                best_score = sc;
+                best_cfg = cfg;
+                println!("  [stage2 start/end] st={:.2} en={:.2} -> Top-1={:.2}% ({}/{})", st_w, en_w, 100.0 * sc.0 as f64 / cached.len() as f64, sc.0, cached.len());
+            }
+        }
+    }
+
+    for &lk_w in &[0.12f32, 0.16, 0.20, 0.24, 0.28] {
+        let cfg = SwipeDecodeConfig {
+            lookahead_weight: lk_w,
+            ..best_cfg
+        };
+        if !passes_multi_device_invariance(encoder, lm, &cfg) {
+            continue;
+        }
+        let sc = eval_cfg(&cfg, lm);
+        if sc > best_score {
+            best_score = sc;
+            best_cfg = cfg;
+            println!("  [stage2 lookahead] lk={:.2} -> Top-1={:.2}% ({}/{})", lk_w, 100.0 * sc.0 as f64 / cached.len() as f64, sc.0, cached.len());
+        }
+    }
+
+    for &(g_min, g_max) in &[(-8.0f32, 8.0f32), (-6.0, 8.0), (-6.0, 10.0), (-5.0, 8.0), (-5.0, 9.0)] {
+        let cfg = SwipeDecodeConfig {
+            ctx_gain_min: g_min,
+            ctx_gain_max: g_max,
+            ..best_cfg
+        };
+        if !passes_multi_device_invariance(encoder, lm, &cfg) {
+            continue;
+        }
+        let sc = eval_cfg(&cfg, lm);
+        if sc > best_score {
+            best_score = sc;
+            best_cfg = cfg;
+            println!("  [stage2 clamp] [{:.1},{:.1}] -> Top-1={:.2}% ({}/{})", g_min, g_max, 100.0 * sc.0 as f64 / cached.len() as f64, sc.0, cached.len());
+        }
+    }
+
+    // Stage 3: Fine local neighborhood around best (unigram_weight, context_weight, length_bonus)
+    let base_u = best_cfg.unigram_weight;
+    let base_c = best_cfg.context_weight;
+    let base_l = best_cfg.length_bonus;
+    for du in [-0.04f32, 0.0, 0.04] {
+        for dc in [-0.06f32, 0.0, 0.06] {
+            for dl in [-0.03f32, 0.0, 0.03] {
+                let cfg = SwipeDecodeConfig {
+                    unigram_weight: (base_u + du).max(0.05),
+                    context_weight: (base_c + dc).max(0.05),
+                    length_bonus: (base_l + dl).max(0.0),
+                    ..best_cfg
+                };
+                if !passes_multi_device_invariance(encoder, lm, &cfg) {
+                    continue;
+                }
+                let sc = eval_cfg(&cfg, lm);
+                if sc > best_score {
+                    best_score = sc;
+                    best_cfg = cfg;
+                    println!(
+                        "  [stage3 fine] uni={:.2} ctx={:.2} len={:.2} -> Top-1={:.2}% ({}/{}) Exact={:.2}%",
+                        cfg.unigram_weight,
+                        cfg.context_weight,
+                        cfg.length_bonus,
+                        100.0 * sc.0 as f64 / cached.len() as f64,
+                        sc.0,
+                        cached.len(),
+                        100.0 * sc.1 as f64 / cached.len() as f64,
+                    );
+                }
+            }
+        }
+    }
+
     println!("Selected best dev config: {best_cfg:?}");
     best_cfg
 }
 
-fn check_multi_device_invariance(encoder: &SwipeEncoder, lm: &mut CnnLanguageModel, cfg: &SwipeDecodeConfig) {
+fn passes_multi_device_invariance(encoder: &SwipeEncoder, lm: &mut NeuralLanguageModel, cfg: &SwipeDecodeConfig) -> bool {
+    let devices = [
+        (320.0f32, 50.0f32, 2.0f32, 16.0f32, 80.0f32),
+        (404.0f32, 57.0f32, 2.75f32, 22.0f32, 140.0f32),
+        (680.0f32, 62.0f32, 3.0f32, 48.0f32, 180.0f32),
+        (880.0f32, 52.0f32, 2.5f32, 100.0f32, 60.0f32),
+    ];
+    let test_phrases = [
+        ("", "Hello"),
+        ("Hello ", "world"),
+        ("I ", "don't"),
+        ("I think ", "it's"),
+        ("The company increased ", "its"),
+        ("Welcome to Hong ", "Kong"),
+        ("See you ", "tomorrow"),
+        ("Thank ", "you"),
+    ];
+    for (w_dp, h_dp, dpi, ox, oy) in devices {
+        let centers = our_alphanum_centers(w_dp, h_dp, dpi, ox, oy);
+        for &(left, target) in &test_phrases {
+            let letters: Vec<usize> = target
+                .bytes()
+                .filter(|b| b.is_ascii_alphabetic())
+                .map(|b| (b.to_ascii_lowercase() - b'a') as usize)
+                .collect();
+            let mut pts = Vec::new();
+            let mut t_ms = 1000.0f32;
+            for w in letters.windows(2) {
+                let (x0, y0) = (centers[2 * w[0]], centers[2 * w[0] + 1]);
+                let (x1, y1) = (centers[2 * w[1]], centers[2 * w[1] + 1]);
+                for step in 0..10 {
+                    let u = step as f32 / 10.0;
+                    let a = 0.5 * (1.0 - (std::f32::consts::PI * u).cos());
+                    pts.push(x0 * (1.0 - a) + x1 * a);
+                    pts.push(y0 * (1.0 - a) + y1 * a);
+                    pts.push(t_ms);
+                    t_ms += 12.0;
+                }
+            }
+            let last = *letters.last().unwrap();
+            pts.push(centers[2 * last]);
+            pts.push(centers[2 * last + 1]);
+            pts.push(t_ms);
+
+            let cands = lm
+                .swipe_suggestions(encoder, left, &pts, &centers, false, false, true, cfg, 5)
+                .unwrap();
+            if cands.first().map(|c| c.word.as_str()) != Some(target) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn check_multi_device_invariance(encoder: &SwipeEncoder, lm: &mut NeuralLanguageModel, cfg: &SwipeDecodeConfig) {
     let devices = [
         ("Compact Portrait (320dp @ 2.0x)", 320.0f32, 50.0f32, 2.0f32, 16.0f32, 80.0f32),
         ("Standard Portrait (404dp @ 2.75x)", 404.0f32, 57.0f32, 2.75f32, 22.0f32, 140.0f32),
@@ -540,6 +717,7 @@ fn main() {
     let mut test_limit = 0usize; // 0 = full 49,184 split
     let mut tune = false;
     let mut run_test = false;
+    let mut tune_json: Option<PathBuf> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -549,13 +727,14 @@ fn main() {
             "--dev-limit" => dev_limit = args.next().unwrap().parse().unwrap(),
             "--test-limit" => test_limit = args.next().unwrap().parse().unwrap(),
             "--tune" => tune = true,
+            "--tune-json" => tune_json = Some(PathBuf::from(args.next().unwrap())),
             "--test" => run_test = true,
             other => panic!("Unknown argument: {other}"),
         }
     }
 
     let cnn_bytes = std::fs::read(&cnn_path).expect("read model.cng");
-    let mut lm = CnnLanguageModel::from_bytes(&cnn_bytes).expect("parse model.cng");
+    let mut lm = NeuralLanguageModel::from_bytes(&cnn_bytes).expect("parse model.cng");
     let encoder = if let Some(p) = swipe_path {
         let bytes = std::fs::read(p).expect("read english_swipe.bin");
         SwipeEncoder::from_bytes(&bytes).expect("parse english_swipe.bin")
@@ -566,7 +745,12 @@ fn main() {
     let unit_centers = load_unit_centers(&futo_dir.join("swipe-5/layouts/qwerty.json"));
     let dev_samples = load_samples(&futo_dir.join("dev.jsonl"), &unit_centers, dev_limit);
     let cfg = if tune {
-        tune_on_dev(&dev_samples, &encoder, &mut lm)
+        let best = tune_on_dev(&dev_samples, &encoder, &mut lm);
+        if let Some(ref out_path) = tune_json {
+            std::fs::write(out_path, serde_json::to_string_pretty(&best).unwrap() + "\n")
+                .expect("write tune_json");
+        }
+        best
     } else {
         SwipeDecodeConfig::default()
     };

@@ -15,12 +15,14 @@ pub struct FusionWeights {
     pub unigram: f32,
     pub bigram: f32,
     pub neural: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neural_empty: Option<f32>,
 }
 impl FusionWeights {
     pub fn validate(&self) -> Result<(), String> {
-        if [self.unigram, self.bigram, self.neural]
-            .iter()
-            .any(|x| !x.is_finite() || *x < 0. || *x > 16.)
+        let ok = |x: f32| x.is_finite() && (0.0..=16.0).contains(&x);
+        if ![self.unigram, self.bigram, self.neural].into_iter().all(ok)
+            || self.neural_empty.is_some_and(|x| !ok(x))
         {
             Err("Fusion weights must be finite and between zero and 16".into())
         } else {
@@ -162,6 +164,7 @@ impl HybridLanguageModel {
             unigram: self.counts.as_ref().map(|c| c.lambda_unigram).unwrap_or(0.),
             bigram: self.counts.as_ref().map(|c| c.lambda_bigram).unwrap_or(0.),
             neural: self.counts.as_ref().map(|c| c.lambda_unigram).unwrap_or(1.),
+            neural_empty: None,
         })
     }
     pub fn mode(&self, left: &str, right: &str) -> Mode {
@@ -254,7 +257,12 @@ impl HybridLanguageModel {
             if !supported.is_empty() {
                 let logits =
                     neural.scores(&ids, &supported.iter().map(|p| p.1).collect::<Vec<_>>())?;
-                apply_neural_priors(&mut scores, &supported, &logits, weights.neural);
+                let eff_neural = if left.is_empty() && right.is_empty() {
+                    weights.neural_empty.unwrap_or(weights.neural)
+                } else {
+                    weights.neural
+                };
+                apply_neural_priors(&mut scores, &supported, &logits, eff_neural);
             }
         }
         Ok((mode, scores))
@@ -314,7 +322,8 @@ mod tests {
         assert!(FusionWeights {
             unigram: 0.,
             bigram: 0.,
-            neural: 0.
+            neural: 0.,
+            neural_empty: Some(0.5),
         }
         .validate()
         .is_ok());
@@ -322,7 +331,8 @@ mod tests {
             assert!(FusionWeights {
                 unigram: 1.,
                 bigram: 1.,
-                neural
+                neural,
+                neural_empty: None,
             }
             .validate()
             .is_err());
