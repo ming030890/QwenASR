@@ -540,7 +540,7 @@ pub fn rank_mixed(lm: &mut HybridLanguageModel, left: &str, right: &str, candida
 // matches would give a one-letter root with one match an unfair probability of 1.
 fn sequence_scores_many(lm:&mut HybridLanguageModel, distribution_cache:&mut Option<(Vec<usize>,Vec<f32>)>,
     contexts:&[String],right:&str,source:&[String])->Result<Vec<Vec<f32>>,String> {
-    if matches!(lm.neural,Some(crate::NeuralLanguageModel::Cnn(_) | crate::NeuralLanguageModel::Kblm(_))) {
+    if lm.neural.is_some() {
         let neural=lm.neural.as_mut().unwrap();
         let ids_by_candidate:Vec<_>=source.iter().map(|text|neural.token_id(text)).collect();
         let targets:Vec<_>=ids_by_candidate.iter().filter_map(|&id|id).collect();
@@ -556,7 +556,7 @@ fn sequence_scores_many(lm:&mut HybridLanguageModel, distribution_cache:&mut Opt
 
 fn sequence_scores(
     lm: &mut HybridLanguageModel,
-    distribution_cache: &mut Option<(Vec<usize>, Vec<f32>)>,
+    _distribution_cache: &mut Option<(Vec<usize>, Vec<f32>)>,
     left: &str,
     right: &str,
     source: &[String],
@@ -564,34 +564,14 @@ fn sequence_scores(
     if lm.mode(left, right) == Mode::Neural {
         let neural = lm.neural.as_mut().unwrap();
         let ids = neural.context(left, right);
-        if matches!(neural, crate::NeuralLanguageModel::Cnn(_) | crate::NeuralLanguageModel::Kblm(_)) {
-            let ids_by_candidate: Vec<_> = source.iter().map(|text| neural.token_id(text)).collect();
-            let targets: Vec<_> = ids_by_candidate.iter().filter_map(|&id| id).collect();
-            let scores = neural.log_probabilities_for(&ids, &targets)?;
-            let mut scores = scores.into_iter();
-            return Ok(ids_by_candidate.into_iter().enumerate().map(|(i, id)| {
-                id.and_then(|_| scores.next()).filter(|v| v.is_finite())
-                    .unwrap_or(-20. - (i as f32 + 1.).ln())
-            }).collect());
-        }
-        let hit = distribution_cache.as_ref().map(|(cached_ids, _)| cached_ids == &ids).unwrap_or(false);
-        if !hit {
-            let values = neural.log_probabilities(&ids)?;
-            *distribution_cache = Some((ids.clone(), values));
-        }
-        let values = &distribution_cache.as_ref().unwrap().1;
-        let neural = lm.neural.as_ref().unwrap();
-        return Ok(source
-            .iter()
-            .enumerate()
-            .map(|(i, token)| {
-                neural
-                    .token_id(token)
-                    .map(|id| values[id])
-                    .filter(|v| v.is_finite())
-                    .unwrap_or(-20. - (i as f32 + 1.).ln())
-            })
-            .collect());
+        let ids_by_candidate: Vec<_> = source.iter().map(|text| neural.token_id(text)).collect();
+        let targets: Vec<_> = ids_by_candidate.iter().filter_map(|&id| id).collect();
+        let scores = neural.log_probabilities_for(&ids, &targets)?;
+        let mut scores = scores.into_iter();
+        return Ok(ids_by_candidate.into_iter().enumerate().map(|(i, id)| {
+            id.and_then(|_| scores.next()).filter(|v| v.is_finite())
+                .unwrap_or(-20. - (i as f32 + 1.).ln())
+        }).collect());
     }
     let order = lm.rank(left, right, source)?;
     let mut scores = vec![0.; source.len()];

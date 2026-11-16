@@ -235,10 +235,6 @@ impl MlkitBiLstmRecognizer {
         self.lm = Some(lm);
     }
 
-    pub fn set_context_lm(&mut self, neural: Option<crate::LanguageModel>) -> Result<()> {
-        self.set_neural_context_lm(neural.map(Into::into))
-    }
-
     pub fn set_neural_context_lm(&mut self, neural: Option<crate::NeuralLanguageModel>) -> Result<()> {
         self.context_lm = Some(crate::hybrid::HybridLanguageModel::with_neural(neural, self.lm.clone(), &self.labels).map_err(anyhow::Error::msg)?);
         Ok(())
@@ -895,7 +891,7 @@ mod tests {
             context_lm: None, language_context: (String::new(),String::new()),
             buf_a: Vec::new(), buf_b: Vec::new(), logits_buf: Vec::new(),
         };
-        recognizer.set_context_lm(None)?;
+        recognizer.set_neural_context_lm(None)?;
         let mut scores = vec![-1.0;3];
         recognizer.fuse_language_model(&mut scores,None);
         assert_eq!(scores,vec![-2.0,-3.0,-4.0]);

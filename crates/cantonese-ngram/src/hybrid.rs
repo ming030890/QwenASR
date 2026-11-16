@@ -1,6 +1,6 @@
 //! Shared context policy for Quick and handwriting. Neural fusion strength is
 //! configured independently for handwriting; Quick ranking is unchanged.
-use crate::{counts::CsrLanguageModel, LanguageModel, NeuralLanguageModel};
+use crate::{counts::CsrLanguageModel, NeuralLanguageModel};
 use std::collections::HashMap;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -57,11 +57,11 @@ fn apply_neural_priors(scores: &mut [f32], supported: &[(usize, usize)], logits:
 }
 impl HybridLanguageModel {
     pub fn new(
-        neural: Option<LanguageModel>,
+        neural: Option<NeuralLanguageModel>,
         counts: Option<CsrLanguageModel>,
         labels: &[String],
     ) -> Result<Self, String> {
-        Self::with_neural(neural.map(Into::into), counts, labels)
+        Self::with_neural(neural, counts, labels)
     }
     pub fn with_neural(
         neural: Option<NeuralLanguageModel>,
