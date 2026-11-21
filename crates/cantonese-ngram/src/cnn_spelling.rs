@@ -16,7 +16,8 @@ struct AcceptancePolicy {
 }
 
 /// 2-layer FFN acceptance policy trained on real and synthetic typo data with
-/// learned edit costs, length interactions and optional dictionary evidence.
+/// learned edit costs, length interactions, dictionary evidence, mid-sentence
+/// capitalization, and character-channel edit cost.
 pub fn accept(
     typed: &str,
     known: bool,
@@ -26,13 +27,16 @@ pub fn accept(
     edits: u8,
     runner: Option<(f32, u8, usize, &str)>,
     literal: Option<f32>,
+    mid_sentence_cap: bool,
+    channel_cost: f64,
+    channel_cost_margin: f64,
 ) -> bool {
     static POLICY: std::sync::OnceLock<AcceptancePolicy> = std::sync::OnceLock::new();
     let policy = POLICY.get_or_init(|| {
         let policy: AcceptancePolicy = serde_json::from_str(include_str!("english_acceptance.json"))
             .expect("Invalid compiled English acceptance policy");
         let inputs = policy.means.len();
-        assert!(matches!(inputs, 20 | 22) && policy.scales.len() == inputs &&
+        assert!(matches!(inputs, 20 | 22 | 24 | 25) && policy.scales.len() == inputs &&
             policy.w1.len() == 24 && policy.w1.iter().all(|row| row.len() == inputs) &&
             policy.scales.iter().all(|v| v.is_finite() && *v > 0.0),
             "Invalid compiled acceptance feature dimensions");
@@ -136,11 +140,14 @@ pub fn accept(
         is_space_split,
         apostrophe_feat,
         completed_feat,
-        if policy.means.len() == 22 && dictionary_contains(&typed.replace('’', "'").to_ascii_lowercase()) { 1.0 } else { 0.0 },
-        if policy.means.len() == 22 && {
+        if policy.means.len() >= 22 && dictionary_contains(&typed.replace('’', "'").to_ascii_lowercase()) { 1.0 } else { 0.0 },
+        if policy.means.len() >= 22 && {
             let lower = word.to_ascii_lowercase();
             if is_split { lower.split(' ').all(dictionary_contains) } else { dictionary_contains(&lower) }
         } { 1.0 } else { 0.0 },
+        if mid_sentence_cap { 1.0 } else { 0.0 },
+        channel_cost.clamp(0.0, policy.margin_cap),
+        channel_cost_margin.clamp(-policy.margin_cap, policy.margin_cap),
     ];
 
     let mut hidden = policy.b1;
@@ -366,13 +373,13 @@ mod tests {
 
     #[test]
     fn learned_acceptance_compares_the_literal_and_never_automatically_completes() {
-        assert!(accept("teh", false, "the", 0, -5., 1, Some((-15., 1, 0, "tea")), None));
-        assert!(!accept("name", true, "word", 0, -5., 1, Some((-15., 1, 0, "ward")), Some(-1.)));
-        assert!(accept("hou", true, "you", 0, -3., 1, Some((-15., 1, 0, "how")), Some(-15.)));
-        assert!(!accept("hou", true, "you", 0, -3., 1, Some((-15., 1, 0, "how")), None));
-        assert!(!accept("hel", false, "hello", 2, -5., 2, Some((-15., 0, 0, "help")), None));
-        assert!(!accept("name", false, "word", 0, -20., 1, Some((-20.1, 1, 0, "ward")), None));
-        assert!(!accept("a", false, "and", 0, -1., 0, Some((-20., 0, 0, "any")), None));
+        assert!(accept("teh", false, "the", 0, -5., 1, Some((-15., 1, 0, "tea")), None, false, 1.5, 2.0));
+        assert!(!accept("name", true, "word", 0, -5., 1, Some((-15., 1, 0, "ward")), Some(-1.), false, 4.0, 0.5));
+        assert!(accept("hou", true, "you", 0, -3., 1, Some((-15., 1, 0, "how")), Some(-15.), false, 2.0, 1.5));
+        assert!(!accept("hou", true, "you", 0, -3., 1, Some((-15., 1, 0, "how")), None, false, 2.0, 1.5));
+        assert!(!accept("hel", false, "hello", 2, -5., 2, Some((-15., 0, 0, "help")), None, false, 6.0, 0.5));
+        assert!(!accept("name", false, "word", 0, -20., 1, Some((-20.1, 1, 0, "ward")), None, false, 4.0, 0.5));
+        assert!(!accept("a", false, "and", 0, -1., 0, Some((-20., 0, 0, "any")), None, false, 8.0, 0.0));
     }
     #[test]
     fn fitted_costs_preserve_operation_order_without_a_position_prior() {

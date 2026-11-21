@@ -71,6 +71,48 @@ impl SpellingIndex {
         }
         Ok(())
     }
+    fn fuzzy_prefixes(&self, node: usize, input: &[u8], max_prefix: usize, radius: usize, depth: usize, last: u8,
+        previous: &[u8;33], before_previous: &[u8;33], out: &mut Vec<(usize,usize,u8)>) -> Result<(),String> {
+        crate::suggestion_request::check()?;
+        for edge in self.children(node) {
+            let mut current = [0u8;33];
+            current[0] = (depth+1) as u8;
+            let mut row_min = current[0];
+            for j in 1..=max_prefix {
+                let mut v = (previous[j]+1).min(current[j-1]+1)
+                    .min(previous[j-1]+u8::from(edge.letter != input[j-1]));
+                if depth > 0 && j > 1 && edge.letter == input[j-2] && last == input[j-1] {
+                    v = v.min(before_previous[j-2]+1);
+                }
+                current[j] = v;
+                if v < row_min { row_min = v; }
+            }
+            if row_min as usize > radius { continue; }
+            let terminal = self.nodes[edge.child as usize].terminal;
+            if terminal != NONE {
+                for j in 1..=max_prefix {
+                    if current[j] as usize <= radius {
+                        out.push((terminal as usize, j, current[j]));
+                    }
+                }
+            }
+            if depth+1 < 32 {
+                self.fuzzy_prefixes(edge.child as usize,input,max_prefix,radius,depth+1,edge.letter,&current,previous,out)?;
+            }
+        }
+        Ok(())
+    }
+    /// All `(word_id, prefix_end, edits)` where `OSA(word, input[..prefix_end]) <= radius`
+    /// and `1 <= prefix_end < input.len()`.
+    pub fn prefix_matches(&self, input: &str, radius: usize) -> Result<Vec<(usize,usize,u8)>,String> {
+        let mut out = Vec::new();
+        if input.len() < 2 || input.len() > 32 { return Ok(out); }
+        let max_prefix = input.len() - 1;
+        let mut previous = [0u8;33];
+        for j in 0..=max_prefix { previous[j] = j as u8; }
+        self.fuzzy_prefixes(0,input.as_bytes(),max_prefix,radius,0,0,&previous,&[0u8;33],&mut out)?;
+        Ok(out)
+    }
     pub fn matches(&self, input: &str, radius: usize, completions: bool) -> Result<Vec<(usize,u8)>,String> {
         let mut out = Vec::new();
         if input.is_empty() || input.len() > 32 { return Ok(out); }
@@ -111,6 +153,22 @@ mod tests {
                 }).collect();
                 assert_eq!(index.matches(input,radius,completions).unwrap(),expected,"{input} {radius} {completions}");
             } }
+        }
+        for input in ["baabx", "transpositoin", "ab'ba"] {
+            for radius in 0..=1 {
+                let mut got = index.prefix_matches(input, radius).unwrap();
+                got.sort_unstable();
+                let mut expected = Vec::new();
+                for (id, w) in words.iter().enumerate() {
+                    for j in 1..input.len() {
+                        if let Some(d) = crate::cnn_spelling::distance(&input.as_bytes()[..j], w.as_bytes(), radius) {
+                            expected.push((id, j, d));
+                        }
+                    }
+                }
+                expected.sort_unstable();
+                assert_eq!(got, expected, "prefix_matches {input} {radius}");
+            }
         }
     }
 }

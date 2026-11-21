@@ -21,14 +21,13 @@ pub struct EnglishSuggestions {
     pub literal_score: Option<f32>,
     pub apostrophe_evidence: Vec<ApostropheEvidence>,
 }
-/// Eligible spellings and split forms, enumerated without inference.
+/// Eligible spellings, enumerated without inference.
 pub struct EnglishCandidatePool {
     input: String,
     original: String,
     pool: Vec<(String, Vec<usize>, u8, usize)>,
     known: bool,
     literal_ids: Vec<usize>,
-    merge_splits: Vec<(usize,usize)>,
     apostrophes: Vec<&'static crate::cnn_spelling::ApostropheForm>,
 }
 
@@ -207,60 +206,13 @@ pub(crate) trait SharedCausalLm {
             let completion = word.starts_with(&input);
             pool.push((word.clone(), ids.clone(), edits, if completion { word.len() - input.len() } else { 0 }));
         }
-        let mut merge_splits = Vec::new();
-        if !known && input.len() >= 3 {
-            let is_short_word = |w: &str| matches!(w, "a" | "i" | "am" | "an" | "as" | "at" | "be" | "by" | "do" | "go" | "he" | "if" | "in" | "is" | "it" | "me" | "my" | "no" | "of" | "on" | "or" | "so" | "to" | "up" | "us" | "we");
-            let is_word = |w: &str| -> Option<usize> {
-                lex.spellings.binary_search_by(|(cand, _)| cand.as_str().cmp(w)).ok()
-            };
-            let is_head_word = |w: &str| matches!(w,
-                "a" | "i" | "am" | "an" | "as" | "at" | "be" | "by" | "do" | "go" |
-                "he" | "if" | "in" | "is" | "it" | "me" | "my" | "no" | "of" | "on" |
-                "or" | "so" | "to" | "up" | "us" | "we" | "the" | "you" | "and" |
-                "for" | "how" | "now" | "not" | "all" | "are" | "can" | "see" |
-                "had" | "has" | "was" | "one" | "who" | "did" | "with" | "this" | "that"
-            );
-            for k in 1..input.len() {
-                let w1 = &input[..k];
-                let w2 = &input[k..];
-                let cap2 = typed.chars().nth(k).is_some_and(|c| c.is_ascii_uppercase());
-                let eligible = cap2 || (w1.len() >= 3 && w2.len() >= 3) || is_head_word(w1);
-                let valid_w1 = w1.len() >= 3 || is_short_word(w1);
-                let valid_w2 = w2.len() >= 3 || (w2.len() == 2 && is_short_word(w2));
-                if eligible && valid_w1 && valid_w2 {
-                    if let (Some(idx1), Some(idx2)) = (is_word(w1), is_word(w2)) {
-                        merge_splits.push((idx1, idx2));
-                    }
-                }
-            }
-            if input.len() >= 5 {
-                for k in 1..input.len() - 1 {
-                    let ch = input.as_bytes()[k];
-                    if matches!(ch, b'b' | b'n' | b'v' | b'c' | b'm') {
-                        let w1 = &input[..k];
-                        let w2 = &input[k + 1..];
-                        let cap2 = typed.chars().nth(k + 1).is_some_and(|c| c.is_ascii_uppercase());
-                        let eligible = cap2 || (w1.len() >= 3 && w2.len() >= 3) || is_head_word(w1);
-                        let valid_w1 = w1.len() >= 3 || is_short_word(w1);
-                        let valid_w2 = w2.len() >= 3 || (w2.len() == 2 && is_short_word(w2));
-                        if eligible && valid_w1 && valid_w2 {
-                            if let (Some(idx1), Some(idx2)) = (is_word(w1), is_word(w2)) {
-                                merge_splits.push((idx1, idx2));
-                            }
-                        }
-                    }
-                }
-            }
-            merge_splits.sort_unstable();
-            merge_splits.dedup();
-        }
         let apostrophes = crate::cnn_spelling::apostrophe_forms(&input).collect();
-        Ok(Some(EnglishCandidatePool { input, original: typed.to_owned(), pool, known, literal_ids, merge_splits, apostrophes }))
+        Ok(Some(EnglishCandidatePool { input, original: typed.to_owned(), pool, known, literal_ids, apostrophes }))
     }
 
     fn shared_rank_english_candidates(&mut self, left: &str, pool: Option<EnglishCandidatePool>, limit: usize,
         touch: Option<&crate::touch::TouchScorer>) -> Result<EnglishSuggestions, String> {
-        let Some(EnglishCandidatePool { input, original, pool, known, literal_ids, merge_splits, apostrophes }) = pool else {
+        let Some(EnglishCandidatePool { input, original, pool, known, literal_ids, apostrophes }) = pool else {
             return Ok(EnglishSuggestions { candidates: vec![], correction: None, known: false, literal_score: None, apostrophe_evidence: vec![] });
         };
         let lex = self.lex_arc();
@@ -304,12 +256,9 @@ pub(crate) trait SharedCausalLm {
             };
             EnglishSuggestion { word: word_str, score: logp[id] - penalty, edits, completed_chars }
         }).collect();
-        for (idx1, idx2) in merge_splits {
-            let (w1, ids1) = &lex.spellings[idx1];
-            let (w2, ids2) = &lex.spellings[idx2];
-            let id1 = ids1.iter().copied().max_by(|&a, &b| logp[a].total_cmp(&logp[b]).then(b.cmp(&a))).unwrap();
-            let id2 = ids2.iter().copied().max_by(|&a, &b| logp[a].total_cmp(&logp[b]).then(b.cmp(&a))).unwrap();
-            let cap2 = original.chars().nth(w1.len()).is_some_and(|c| c.is_ascii_uppercase());
+        // Joint noisy-channel beam decoder for missing/substituted spaces
+        // (no hardcoded word lists or key lists; uses KBLM03 + learned channel.json).
+        if !known && input.len() >= 3 && input.len() <= 32 {
             let format_tok = |w: &str, token: &str, cap: bool| -> String {
                 if w == "i" {
                     "I".to_string()
@@ -327,22 +276,183 @@ pub(crate) trait SharedCausalLm {
                     token.to_string()
                 }
             };
-            let combined_word = format!("{} {}", format_tok(w1, &lex.tokens[id1], cap1), format_tok(w2, &lex.tokens[id2], cap2));
-            let is_exact = (w1.len() + w2.len() == input.len()) && input.starts_with(w1) && input.ends_with(w2);
-            let combined_raw = format!("{w1} {w2}");
-            let edits = if is_exact { 1 } else { crate::cnn_spelling::distance(input.as_bytes(), combined_raw.as_bytes(), 3).unwrap_or(2) };
-            let score = if is_exact {
-                logp[id1] + logp[id2] * 0.5 - 1.5
-            } else {
-                let pen = crate::cnn_spelling::edit_penalty(input.as_bytes(), combined_raw.as_bytes(), edits);
-                logp[id1] + logp[id2] * 0.5 - pen
-            };
-            ranked.push(EnglishSuggestion {
-                word: combined_word,
-                score,
-                edits,
-                completed_chars: 0,
-            });
+            let sp_del = lex.channel.space_deletion_cost();
+            let r1 = if input.len() >= 4 { 1 } else { 0 };
+            let prefixes = lex.spelling_index.prefix_matches(&input, r1)?;
+            // (beam_score, idx1, id1, j_end, j2_start, ch_so_far, edits1)
+            let mut beams1: Vec<(f64, usize, usize, usize, usize, f64, u8)> = Vec::new();
+            for (idx1, j, edits1) in prefixes {
+                let (w1, ids1) = &lex.spellings[idx1];
+                if (edits1 as usize) >= j.min(w1.len()) {
+                    continue;
+                }
+                let id1 = ids1.iter().copied().max_by(|&a, &b| logp[a].total_cmp(&logp[b]).then(b.cmp(&a))).unwrap();
+                let ch1 = lex.channel.edit_cost(&input[..j], w1);
+                let lp1 = logp[id1] as f64;
+                // Transition A: missing space (deletion)
+                let c_del = ch1 + sp_del;
+                beams1.push((lp1 - c_del, idx1, id1, j, j, c_del, edits1));
+                // Transition B: space mistapped as observed letter at input[j]
+                if j + 1 < input.len() {
+                    let sp_sub = lex.channel.space_substitution_cost(input.as_bytes()[j]);
+                    let c_sub = ch1 + sp_sub;
+                    beams1.push((lp1 - c_sub, idx1, id1, j, j + 1, c_sub, edits1));
+                }
+            }
+            beams1.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+            // Deduplicate by (idx1, j2_start), keeping best beam score
+            let mut top_beams1: Vec<(f64, usize, usize, usize, usize, f64, u8)> = Vec::with_capacity(12);
+            for b in beams1 {
+                if !top_beams1.iter().any(|x| x.1 == b.1 && x.4 == b.4) {
+                    top_beams1.push(b);
+                    if top_beams1.len() >= 12 {
+                        break;
+                    }
+                }
+            }
+
+            let mut logp2_cache: Vec<(usize, Vec<f32>)> = Vec::new();
+            let mut split_cands: HashMap<String, (f32, u8)> = HashMap::new();
+            // (beam2_score, idx1, id1, idx2, id2, j2_start, j3_start, ch_so_far, edits_so_far)
+            let mut beams2: Vec<(f64, usize, usize, usize, usize, usize, usize, f64, u8)> = Vec::new();
+
+            for &(_, idx1, id1, _j1, j2, ch_prefix, edits1) in &top_beams1 {
+                let rem = &input[j2..];
+                if rem.is_empty() {
+                    continue;
+                }
+                let cache_pos = if let Some(p) = logp2_cache.iter().position(|(k, _)| *k == id1) {
+                    p
+                } else {
+                    let mut ctx1 = context.clone();
+                    ctx1.rotate_left(1);
+                    ctx1[31] = id1;
+                    let lp2 = self.eval_log_probabilities(&ctx1)?;
+                    logp2_cache.push((id1, lp2));
+                    logp2_cache.len() - 1
+                };
+                let logp2 = &logp2_cache[cache_pos].1;
+                let (w1, _) = &lex.spellings[idx1];
+                let cap2 = original.chars().nth(j2).is_some_and(|c| c.is_ascii_uppercase());
+
+                // 2-word completion for `rem`
+                let r2 = if rem.len() >= 3 { 1 } else { 0 };
+                let mut best_w2: Vec<(f64, usize, usize, f64, u8)> = Vec::new();
+                for (idx2, edits2) in lex.spelling_index.matches(rem, r2, false)? {
+                    let (w2, ids2) = &lex.spellings[idx2];
+                    if (edits2 as usize) >= rem.len().min(w2.len()) {
+                        continue;
+                    }
+                    let id2 = ids2.iter().copied().max_by(|&a, &b| logp2[a].total_cmp(&logp2[b]).then(b.cmp(&a))).unwrap();
+                    let ch2 = lex.channel.edit_cost(rem, w2);
+                    let total_ch = ch_prefix + ch2;
+                    // Exact Bayes joint log-probability: log P(w1 | left) + log P(w2 | left, w1) - channel_cost(obs, "w1 w2")
+                    let score = (logp[id1] as f64) + (logp2[id2] as f64) - total_ch;
+                    best_w2.push((score, idx2, id2, total_ch, edits2));
+                }
+                best_w2.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+                for (score, idx2, id2, _total_ch, edits2) in best_w2.into_iter().take(2) {
+                    let (w2, _) = &lex.spellings[idx2];
+                    let combined_word = format!("{} {}", format_tok(w1, &lex.tokens[id1], should_cap), format_tok(w2, &lex.tokens[id2], cap2));
+                    let combined_raw = format!("{w1} {w2}");
+                    let fallback_edits = (edits1 + 1 + edits2).min(4);
+                    let edits = crate::cnn_spelling::distance(input.as_bytes(), combined_raw.as_bytes(), 4).unwrap_or(fallback_edits);
+                    let sc = score as f32;
+                    split_cands.entry(combined_word)
+                        .and_modify(|e| { if sc > e.0 { *e = (sc, edits); } })
+                        .or_insert((sc, edits));
+                }
+
+                // 3-word beam extension for longer merged bursts (e.g. "tovtouvtomorrow")
+                if rem.len() >= 6 {
+                    let r2p = if rem.len() >= 7 { 1 } else { 0 };
+                    for (idx2, k, edits2) in lex.spelling_index.prefix_matches(rem, r2p)? {
+                        let (w2, ids2) = &lex.spellings[idx2];
+                        if (edits2 as usize) >= k.min(w2.len()) {
+                            continue;
+                        }
+                        let id2 = ids2.iter().copied().max_by(|&a, &b| logp2[a].total_cmp(&logp2[b]).then(b.cmp(&a))).unwrap();
+                        let ch2 = lex.channel.edit_cost(&rem[..k], w2);
+                        let base_lp = (logp[id1] as f64) + (logp2[id2] as f64);
+                        let c_del = ch_prefix + ch2 + sp_del;
+                        beams2.push((base_lp - c_del, idx1, id1, idx2, id2, j2, j2 + k, c_del, edits1 + 1 + edits2));
+                        if k + 1 < rem.len() {
+                            let sp2 = lex.channel.space_substitution_cost(rem.as_bytes()[k]);
+                            let c_sub = ch_prefix + ch2 + sp2;
+                            beams2.push((base_lp - c_sub, idx1, id1, idx2, id2, j2, j2 + k + 1, c_sub, edits1 + 1 + edits2));
+                        }
+                    }
+                }
+            }
+
+            // Expand top-4 3-word beams if present
+            if !beams2.is_empty() {
+                beams2.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+                let mut top_beams2 = Vec::with_capacity(4);
+                for b in beams2 {
+                    if !top_beams2.iter().any(|x: &(f64, usize, usize, usize, usize, usize, usize, f64, u8)| x.1 == b.1 && x.3 == b.3 && x.6 == b.6) {
+                        top_beams2.push(b);
+                        if top_beams2.len() >= 4 {
+                            break;
+                        }
+                    }
+                }
+                for (_, idx1, id1, idx2, id2, j2, j3, ch_prefix2, edits_so_far) in top_beams2 {
+                    let rem3 = &input[j3..];
+                    if rem3.is_empty() {
+                        continue;
+                    }
+                    let mut ctx2 = context.clone();
+                    ctx2.rotate_left(2);
+                    ctx2[30] = id1;
+                    ctx2[31] = id2;
+                    let logp3 = self.eval_log_probabilities(&ctx2)?;
+                    let r3 = if rem3.len() >= 3 { 1 } else { 0 };
+                    let mut best_w3: Option<(f64, usize, usize, u8)> = None;
+                    for (idx3, edits3) in lex.spelling_index.matches(rem3, r3, false)? {
+                        let (w3, ids3) = &lex.spellings[idx3];
+                        if (edits3 as usize) >= rem3.len().min(w3.len()) {
+                            continue;
+                        }
+                        let id3 = ids3.iter().copied().max_by(|&a, &b| logp3[a].total_cmp(&logp3[b]).then(b.cmp(&a))).unwrap();
+                        let ch3 = lex.channel.edit_cost(rem3, w3);
+                        let score = (logp[id1] as f64) + (logp2_cache.iter().find(|(k, _)| *k == id1).unwrap().1[id2] as f64)
+                            + (logp3[id3] as f64) - (ch_prefix2 + ch3);
+                        if best_w3.as_ref().is_none_or(|b| score > b.0) {
+                            best_w3 = Some((score, idx3, id3, edits3));
+                        }
+                    }
+                    if let Some((score, idx3, id3, edits3)) = best_w3 {
+                        let (w1, _) = &lex.spellings[idx1];
+                        let (w2, _) = &lex.spellings[idx2];
+                        let (w3, _) = &lex.spellings[idx3];
+                        let cap2 = original.chars().nth(j2).is_some_and(|c| c.is_ascii_uppercase());
+                        let cap3 = original.chars().nth(j3).is_some_and(|c| c.is_ascii_uppercase());
+                        let combined_word = format!(
+                            "{} {} {}",
+                            format_tok(w1, &lex.tokens[id1], should_cap),
+                            format_tok(w2, &lex.tokens[id2], cap2),
+                            format_tok(w3, &lex.tokens[id3], cap3),
+                        );
+                        let combined_raw = format!("{w1} {w2} {w3}");
+                        let fallback_edits = (edits_so_far + 1 + edits3).min(4);
+                        let edits = crate::cnn_spelling::distance(input.as_bytes(), combined_raw.as_bytes(), 4).unwrap_or(fallback_edits);
+                        let sc = score as f32;
+                        split_cands.entry(combined_word)
+                            .and_modify(|e| { if sc > e.0 { *e = (sc, edits); } })
+                            .or_insert((sc, edits));
+                    }
+                }
+            }
+
+            for (combined_word, (score, edits)) in split_cands {
+                ranked.push(EnglishSuggestion {
+                    word: combined_word,
+                    score,
+                    edits,
+                    completed_chars: 0,
+                });
+            }
         }
         if apostrophes.is_empty() {
             if let Some(touch) = touch {
@@ -369,6 +479,9 @@ pub(crate) trait SharedCausalLm {
             if crate::cnn_spelling::accept_apostrophe(features) { restored = Some(form.word.clone()); }
             apostrophe_evidence.push(ApostropheEvidence { word: form.word.clone(), features, score });
         }
+        let sentence_start = left.trim().is_empty() || is_sentence_start ||
+            left.trim_end_matches([' ', '\t']).ends_with('\n');
+        let mid_sentence_cap = cap1 && !sentence_start;
         ranked.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.word.cmp(&b.word)));
         let correction = ranked.first().filter(|best| {
             if cap1 && best.edits >= 2 && !known {
@@ -376,8 +489,12 @@ pub(crate) trait SharedCausalLm {
             }
             let runner = ranked.iter().find(|r| !r.word.eq_ignore_ascii_case(&best.word))
                 .map(|r| (r.score, r.edits, r.completed_chars, r.word.as_str()));
+            let best_ch = lex.channel.edit_cost(&input, &best.word.to_ascii_lowercase());
+            let ch_margin = runner
+                .map(|(_, _, _, rw)| lex.channel.edit_cost(&input, &rw.to_ascii_lowercase()) - best_ch)
+                .unwrap_or(20.0);
             crate::cnn_spelling::accept(&input, known, &best.word, best.completed_chars,
-                best.score, best.edits, runner, literal_score)
+                best.score, best.edits, runner, literal_score, mid_sentence_cap, best_ch, ch_margin)
         }).map(|best| best.word.clone());
         for evidence in &apostrophe_evidence {
             ranked.insert(0, EnglishSuggestion { word: evidence.word.clone(),
@@ -408,8 +525,6 @@ pub(crate) trait SharedCausalLm {
                     edits: crate::cnn_spelling::distance(input.as_bytes(), word.as_bytes(), 4).unwrap_or(4), completed_chars: 0 });
             }
         }
-        let sentence_start = left.trim().is_empty() || is_sentence_start ||
-            left.trim_end_matches([' ', '\t']).ends_with('\n');
         let surface = |word: &str| {
             let mut result = crate::cnn_spelling::canonical(word)
                 .and_then(|key| lex.spellings.binary_search_by(|(w, _)| w.cmp(&key)).ok())

@@ -136,6 +136,20 @@ impl Decoder {
     pub fn english_log_mass(&self, logp: &[f32]) -> f64 {
         logsum(self.english_ids.iter().map(|&i| logp[i] as f64))
     }
+    pub fn edit_cost(&self, observed: &str, intended: &str) -> f64 {
+        let obs = observed.as_bytes();
+        let int = intended.as_bytes();
+        if obs.len() > 32 || int.len() > 32 {
+            return 20.0;
+        }
+        self.channel.cost(obs, int)
+    }
+    pub fn space_deletion_cost(&self) -> f64 {
+        self.channel.deletion[28][0]
+    }
+    pub fn space_substitution_cost(&self, observed: u8) -> f64 {
+        self.channel.substitution[28][char_id(observed.to_ascii_lowercase())]
+    }
     pub fn correction(&self,left:&str,input:&str,logp:&[f32])->Result<Option<String>,String> {
         // Mixed-language contexts retain their separately calibrated decoder.
         if left.trim().is_empty() || left.chars().any(|c|matches!(c,'\u{3400}'..='\u{9fff}'|'\u{20000}'..='\u{323af}')) ||
