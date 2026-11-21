@@ -256,7 +256,16 @@ pub(crate) trait SharedCausalLm {
             };
             EnglishSuggestion { word: word_str, score: logp[id] - penalty, edits, completed_chars }
         }).collect();
-        // Joint noisy-channel beam decoder for missing/substituted spaces
+        // Apply touch geometry adjustments to single-word candidates before computing
+        // exact branch-and-bound bounds (touch.adjustment is always 0.0 for multi-word splits).
+        if apostrophes.is_empty() {
+            if let Some(touch) = touch {
+                for row in &mut ranked {
+                    row.score += touch.adjustment(&row.word, row.edits, row.completed_chars);
+                }
+            }
+        }
+        // Pure-ML beam split decoder for merged words (missing space OR space mistapped as any letter)
         // (no hardcoded word lists or key lists; uses KBLM03 + learned channel.json).
         if !known && input.len() >= 3 && input.len() <= 32 {
             let format_tok = |w: &str, token: &str, cap: bool| -> String {
@@ -311,14 +320,78 @@ pub(crate) trait SharedCausalLm {
                 }
             }
 
+            // Exact branch-and-bound lower floor for top-2 ranking & acceptance:
+            // Because log P(w2 | left, w1) <= 0 and channel_cost(rem, w2) >= 0,
+            // every beam's prefix score is a strict upper bound on any completion.
+            let (mut top1_sc, mut top2_sc) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+            for r in &ranked {
+                let s = r.score as f64;
+                if s > top1_sc {
+                    top2_sc = top1_sc;
+                    top1_sc = s;
+                } else if s > top2_sc {
+                    top2_sc = s;
+                }
+            }
+            let margin_cap = crate::cnn_spelling::margin_cap();
+
             let mut logp2_cache: Vec<(usize, Vec<f32>)> = Vec::new();
             let mut split_cands: HashMap<String, (f32, u8)> = HashMap::new();
             // (beam2_score, idx1, id1, idx2, id2, j2_start, j3_start, ch_so_far, edits_so_far)
             let mut beams2: Vec<(f64, usize, usize, usize, usize, usize, usize, f64, u8)> = Vec::new();
 
-            for &(_, idx1, id1, _j1, j2, ch_prefix, edits1) in &top_beams1 {
+            for &(beam_ub, idx1, id1, _j1, j2, ch_prefix, edits1) in &top_beams1 {
+                let prune_floor = top2_sc.max(top1_sc - margin_cap);
+                if beam_ub <= prune_floor {
+                    break;
+                }
                 let rem = &input[j2..];
                 if rem.is_empty() {
+                    continue;
+                }
+                // Compute exact channel-cost lower bounds on `rem` BEFORE running KBLM03:
+                // since log P(w2 | left, w1) <= 0 and log P(w3 | ...) <= 0, if no 2-word
+                // or 3-word completion can exceed `prune_floor`, skip the NN forward pass.
+                let r2 = if rem.len() >= 3 { 1 } else { 0 };
+                let mut w2_cands: Vec<(usize, u8, f64)> = Vec::new();
+                let mut min_ch2 = f64::INFINITY;
+                for (idx2, edits2) in lex.spelling_index.matches(rem, r2, false)? {
+                    let (w2, _) = &lex.spellings[idx2];
+                    if (edits2 as usize) >= rem.len().min(w2.len()) {
+                        continue;
+                    }
+                    let ch2 = lex.channel.edit_cost(rem, w2);
+                    if ch2 < min_ch2 {
+                        min_ch2 = ch2;
+                    }
+                    w2_cands.push((idx2, edits2, ch2));
+                }
+                let mut w2p_cands: Vec<(usize, usize, u8, f64)> = Vec::new();
+                let mut min_inc3 = f64::INFINITY;
+                if rem.len() >= 6 {
+                    let r2p = if rem.len() >= 7 { 1 } else { 0 };
+                    for (idx2, k, edits2) in lex.spelling_index.prefix_matches(rem, r2p)? {
+                        let (w2, _) = &lex.spellings[idx2];
+                        if (edits2 as usize) >= k.min(w2.len()) {
+                            continue;
+                        }
+                        let ch2 = lex.channel.edit_cost(&rem[..k], w2);
+                        let inc_del = ch2 + sp_del;
+                        if inc_del < min_inc3 {
+                            min_inc3 = inc_del;
+                        }
+                        if k + 1 < rem.len() {
+                            let inc_sub = ch2 + lex.channel.space_substitution_cost(rem.as_bytes()[k]);
+                            if inc_sub < min_inc3 {
+                                min_inc3 = inc_sub;
+                            }
+                        }
+                        w2p_cands.push((idx2, k, edits2, ch2));
+                    }
+                }
+                let can_beat_2 = min_ch2.is_finite() && (beam_ub - min_ch2 > prune_floor);
+                let can_beat_3 = min_inc3.is_finite() && (beam_ub - min_inc3 > prune_floor);
+                if !can_beat_2 && !can_beat_3 {
                     continue;
                 }
                 let cache_pos = if let Some(p) = logp2_cache.iter().position(|(k, _)| *k == id1) {
@@ -336,43 +409,41 @@ pub(crate) trait SharedCausalLm {
                 let cap2 = original.chars().nth(j2).is_some_and(|c| c.is_ascii_uppercase());
 
                 // 2-word completion for `rem`
-                let r2 = if rem.len() >= 3 { 1 } else { 0 };
-                let mut best_w2: Vec<(f64, usize, usize, f64, u8)> = Vec::new();
-                for (idx2, edits2) in lex.spelling_index.matches(rem, r2, false)? {
-                    let (w2, ids2) = &lex.spellings[idx2];
-                    if (edits2 as usize) >= rem.len().min(w2.len()) {
-                        continue;
+                if can_beat_2 {
+                    let mut best_w2: Vec<(f64, usize, usize, f64, u8)> = Vec::new();
+                    for (idx2, edits2, ch2) in w2_cands {
+                        let (_, ids2) = &lex.spellings[idx2];
+                        let id2 = ids2.iter().copied().max_by(|&a, &b| logp2[a].total_cmp(&logp2[b]).then(b.cmp(&a))).unwrap();
+                        let total_ch = ch_prefix + ch2;
+                        // Exact Bayes joint log-probability: log P(w1 | left) + log P(w2 | left, w1) - channel_cost(obs, "w1 w2")
+                        let score = (logp[id1] as f64) + (logp2[id2] as f64) - total_ch;
+                        best_w2.push((score, idx2, id2, total_ch, edits2));
                     }
-                    let id2 = ids2.iter().copied().max_by(|&a, &b| logp2[a].total_cmp(&logp2[b]).then(b.cmp(&a))).unwrap();
-                    let ch2 = lex.channel.edit_cost(rem, w2);
-                    let total_ch = ch_prefix + ch2;
-                    // Exact Bayes joint log-probability: log P(w1 | left) + log P(w2 | left, w1) - channel_cost(obs, "w1 w2")
-                    let score = (logp[id1] as f64) + (logp2[id2] as f64) - total_ch;
-                    best_w2.push((score, idx2, id2, total_ch, edits2));
-                }
-                best_w2.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-                for (score, idx2, id2, _total_ch, edits2) in best_w2.into_iter().take(2) {
-                    let (w2, _) = &lex.spellings[idx2];
-                    let combined_word = format!("{} {}", format_tok(w1, &lex.tokens[id1], should_cap), format_tok(w2, &lex.tokens[id2], cap2));
-                    let combined_raw = format!("{w1} {w2}");
-                    let fallback_edits = (edits1 + 1 + edits2).min(4);
-                    let edits = crate::cnn_spelling::distance(input.as_bytes(), combined_raw.as_bytes(), 4).unwrap_or(fallback_edits);
-                    let sc = score as f32;
-                    split_cands.entry(combined_word)
-                        .and_modify(|e| { if sc > e.0 { *e = (sc, edits); } })
-                        .or_insert((sc, edits));
+                    best_w2.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+                    for (score, idx2, id2, _total_ch, edits2) in best_w2.into_iter().take(2) {
+                        if score > top1_sc {
+                            top2_sc = top1_sc;
+                            top1_sc = score;
+                        } else if score > top2_sc {
+                            top2_sc = score;
+                        }
+                        let (w2, _) = &lex.spellings[idx2];
+                        let combined_word = format!("{} {}", format_tok(w1, &lex.tokens[id1], should_cap), format_tok(w2, &lex.tokens[id2], cap2));
+                        let combined_raw = format!("{w1} {w2}");
+                        let fallback_edits = (edits1 + 1 + edits2).min(4);
+                        let edits = crate::cnn_spelling::distance(input.as_bytes(), combined_raw.as_bytes(), 4).unwrap_or(fallback_edits);
+                        let sc = score as f32;
+                        split_cands.entry(combined_word)
+                            .and_modify(|e| { if sc > e.0 { *e = (sc, edits); } })
+                            .or_insert((sc, edits));
+                    }
                 }
 
                 // 3-word beam extension for longer merged bursts (e.g. "tovtouvtomorrow")
-                if rem.len() >= 6 {
-                    let r2p = if rem.len() >= 7 { 1 } else { 0 };
-                    for (idx2, k, edits2) in lex.spelling_index.prefix_matches(rem, r2p)? {
-                        let (w2, ids2) = &lex.spellings[idx2];
-                        if (edits2 as usize) >= k.min(w2.len()) {
-                            continue;
-                        }
+                if can_beat_3 {
+                    for (idx2, k, edits2, ch2) in w2p_cands {
+                        let (_, ids2) = &lex.spellings[idx2];
                         let id2 = ids2.iter().copied().max_by(|&a, &b| logp2[a].total_cmp(&logp2[b]).then(b.cmp(&a))).unwrap();
-                        let ch2 = lex.channel.edit_cost(&rem[..k], w2);
                         let base_lp = (logp[id1] as f64) + (logp2[id2] as f64);
                         let c_del = ch_prefix + ch2 + sp_del;
                         beams2.push((base_lp - c_del, idx1, id1, idx2, id2, j2, j2 + k, c_del, edits1 + 1 + edits2));
@@ -385,7 +456,7 @@ pub(crate) trait SharedCausalLm {
                 }
             }
 
-            // Expand top-4 3-word beams if present
+            // Expand top-4 3-word beams if present (with exact branch-and-bound pruning)
             if !beams2.is_empty() {
                 beams2.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
                 let mut top_beams2 = Vec::with_capacity(4);
@@ -397,9 +468,30 @@ pub(crate) trait SharedCausalLm {
                         }
                     }
                 }
-                for (_, idx1, id1, idx2, id2, j2, j3, ch_prefix2, edits_so_far) in top_beams2 {
+                for (beam2_ub, idx1, id1, idx2, id2, j2, j3, ch_prefix2, edits_so_far) in top_beams2 {
+                    let prune_floor = top2_sc.max(top1_sc - margin_cap);
+                    if beam2_ub <= prune_floor {
+                        break;
+                    }
                     let rem3 = &input[j3..];
                     if rem3.is_empty() {
+                        continue;
+                    }
+                    let r3 = if rem3.len() >= 3 { 1 } else { 0 };
+                    let mut w3_cands: Vec<(usize, u8, f64)> = Vec::new();
+                    let mut min_ch3 = f64::INFINITY;
+                    for (idx3, edits3) in lex.spelling_index.matches(rem3, r3, false)? {
+                        let (w3, _) = &lex.spellings[idx3];
+                        if (edits3 as usize) >= rem3.len().min(w3.len()) {
+                            continue;
+                        }
+                        let ch3 = lex.channel.edit_cost(rem3, w3);
+                        if ch3 < min_ch3 {
+                            min_ch3 = ch3;
+                        }
+                        w3_cands.push((idx3, edits3, ch3));
+                    }
+                    if !min_ch3.is_finite() || (beam2_ub - min_ch3 <= prune_floor) {
                         continue;
                     }
                     let mut ctx2 = context.clone();
@@ -407,22 +499,23 @@ pub(crate) trait SharedCausalLm {
                     ctx2[30] = id1;
                     ctx2[31] = id2;
                     let logp3 = self.eval_log_probabilities(&ctx2)?;
-                    let r3 = if rem3.len() >= 3 { 1 } else { 0 };
+                    let lp2_id2 = logp2_cache.iter().find(|(k, _)| *k == id1).unwrap().1[id2] as f64;
                     let mut best_w3: Option<(f64, usize, usize, u8)> = None;
-                    for (idx3, edits3) in lex.spelling_index.matches(rem3, r3, false)? {
-                        let (w3, ids3) = &lex.spellings[idx3];
-                        if (edits3 as usize) >= rem3.len().min(w3.len()) {
-                            continue;
-                        }
+                    for (idx3, edits3, ch3) in w3_cands {
+                        let (_, ids3) = &lex.spellings[idx3];
                         let id3 = ids3.iter().copied().max_by(|&a, &b| logp3[a].total_cmp(&logp3[b]).then(b.cmp(&a))).unwrap();
-                        let ch3 = lex.channel.edit_cost(rem3, w3);
-                        let score = (logp[id1] as f64) + (logp2_cache.iter().find(|(k, _)| *k == id1).unwrap().1[id2] as f64)
-                            + (logp3[id3] as f64) - (ch_prefix2 + ch3);
+                        let score = (logp[id1] as f64) + lp2_id2 + (logp3[id3] as f64) - (ch_prefix2 + ch3);
                         if best_w3.as_ref().is_none_or(|b| score > b.0) {
                             best_w3 = Some((score, idx3, id3, edits3));
                         }
                     }
                     if let Some((score, idx3, id3, edits3)) = best_w3 {
+                        if score > top1_sc {
+                            top2_sc = top1_sc;
+                            top1_sc = score;
+                        } else if score > top2_sc {
+                            top2_sc = score;
+                        }
                         let (w1, _) = &lex.spellings[idx1];
                         let (w2, _) = &lex.spellings[idx2];
                         let (w3, _) = &lex.spellings[idx3];
@@ -452,13 +545,6 @@ pub(crate) trait SharedCausalLm {
                     edits,
                     completed_chars: 0,
                 });
-            }
-        }
-        if apostrophes.is_empty() {
-            if let Some(touch) = touch {
-                for row in &mut ranked {
-                    row.score += touch.adjustment(&row.word, row.edits, row.completed_chars);
-                }
             }
         }
         let original_best = ranked.iter().map(|r| r.score).max_by(f32::total_cmp);

@@ -15,6 +15,25 @@ struct AcceptancePolicy {
     preserve_known_words: bool,
 }
 
+fn policy() -> &'static AcceptancePolicy {
+    static POLICY: std::sync::OnceLock<AcceptancePolicy> = std::sync::OnceLock::new();
+    POLICY.get_or_init(|| {
+        let policy: AcceptancePolicy = serde_json::from_str(include_str!("english_acceptance.json"))
+            .expect("Invalid compiled English acceptance policy");
+        let inputs = policy.means.len();
+        assert!(matches!(inputs, 20 | 22 | 24 | 25) && policy.scales.len() == inputs &&
+            policy.w1.len() == 24 && policy.w1.iter().all(|row| row.len() == inputs) &&
+            policy.scales.iter().all(|v| v.is_finite() && *v > 0.0),
+            "Invalid compiled acceptance feature dimensions");
+        policy
+    })
+}
+
+/// Fitted margin cap from the compiled acceptance policy.
+pub fn margin_cap() -> f64 {
+    policy().margin_cap
+}
+
 /// 2-layer FFN acceptance policy trained on real and synthetic typo data with
 /// learned edit costs, length interactions, dictionary evidence, mid-sentence
 /// capitalization, and character-channel edit cost.
@@ -31,17 +50,7 @@ pub fn accept(
     channel_cost: f64,
     channel_cost_margin: f64,
 ) -> bool {
-    static POLICY: std::sync::OnceLock<AcceptancePolicy> = std::sync::OnceLock::new();
-    let policy = POLICY.get_or_init(|| {
-        let policy: AcceptancePolicy = serde_json::from_str(include_str!("english_acceptance.json"))
-            .expect("Invalid compiled English acceptance policy");
-        let inputs = policy.means.len();
-        assert!(matches!(inputs, 20 | 22 | 24 | 25) && policy.scales.len() == inputs &&
-            policy.w1.len() == 24 && policy.w1.iter().all(|row| row.len() == inputs) &&
-            policy.scales.iter().all(|v| v.is_finite() && *v > 0.0),
-            "Invalid compiled acceptance feature dimensions");
-        policy
-    });
+    let policy = policy();
     if word.eq_ignore_ascii_case(typed) && word != typed {
         return true;
     }
