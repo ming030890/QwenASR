@@ -19,6 +19,10 @@ pub(crate) struct Decoder {
     words:Vec<Word>, index:crate::spelling_index::SpellingIndex,
     neural:HashMap<String,(Vec<usize>,f64)>, english_ids:Vec<usize>,
     channel:Channel, metadata:Metadata, policy:Policy,
+    char_probs: [[f64; 26]; 26],
+    ins_f32: [[f32; 29]; 29],
+    min_del_f32: [f32; 29],
+    trans_f32: [[f32; 29]; 29],
     cache:Mutex<VecDeque<(String,Proposals)>>,
 }
 
@@ -40,6 +44,38 @@ impl Channel {
             x[i][j]=v;
         }}
         // The fitted feature cache uses float32 edit costs.
+        x[observed.len()][intended.len()] as f32 as f64
+    }
+    fn cost_with_sub(&self, observed: &[u8], intended: &[u8], sub_table: &[[f32; 29]]) -> f64 {
+        if sub_table.len() != observed.len() {
+            return self.cost(observed, intended);
+        }
+        let mut x = [[0.0f64; 33]; 33];
+        for i in 0..=observed.len() {
+            for j in 0..=intended.len() {
+                if i == 0 && j == 0 {
+                    continue;
+                }
+                let mut v = f64::INFINITY;
+                if i > 0 {
+                    let p = if i > 1 { char_id(observed[i - 2]) } else { 0 };
+                    v = v.min(x[i - 1][j] + self.insertion[p][char_id(observed[i - 1])]);
+                }
+                if j > 0 {
+                    let c = char_id(intended[j - 1]);
+                    let repeat = (j > 1 && intended[j - 2] == intended[j - 1])
+                        || (j < intended.len() && intended[j] == intended[j - 1]);
+                    v = v.min(x[i][j - 1] + self.deletion[c][usize::from(repeat)]);
+                }
+                if i > 0 && j > 0 {
+                    v = v.min(x[i - 1][j - 1] + sub_table[i - 1][char_id(intended[j - 1])] as f64);
+                }
+                if i > 1 && j > 1 && observed[i - 1] == intended[j - 2] && observed[i - 2] == intended[j - 1] {
+                    v = v.min(x[i - 2][j - 2] + self.transposition[char_id(intended[j - 2])][char_id(intended[j - 1])]);
+                }
+                x[i][j] = v;
+            }
+        }
         x[observed.len()][intended.len()] as f32 as f64
     }
 }
@@ -102,10 +138,36 @@ impl Decoder {
             Word { text, log_frequency: f.ln(), ids, prior }
         }).collect();
         let index=crate::spelling_index::SpellingIndex::new(words.iter().map(|w|w.text.as_str()));
+        let channel: Channel = serde_json::from_str(include_str!("english_channel_data/channel.json")).unwrap();
+        let mut char_probs = [[0.0f64; 26]; 26];
+        for c in 0..26 {
+            let mut z = 0.0;
+            for o in 0..26 {
+                let p = (-channel.substitution[c + 1][o + 1]).exp();
+                char_probs[c][o] = p;
+                z += p;
+            }
+            if z > 0.0 {
+                for o in 0..26 {
+                    char_probs[c][o] /= z;
+                }
+            }
+        }
+        let mut ins_f32 = [[0.0f32; 29]; 29];
+        let mut min_del_f32 = [0.0f32; 29];
+        let mut trans_f32 = [[0.0f32; 29]; 29];
+        for i in 0..29 {
+            min_del_f32[i] = channel.deletion[i][0].min(channel.deletion[i][1]) as f32;
+            for j in 0..29 {
+                ins_f32[i][j] = channel.insertion[i][j] as f32;
+                trans_f32[i][j] = channel.transposition[i][j] as f32;
+            }
+        }
         Self {words,index,neural,english_ids:english_ids.to_vec(),
-            channel:serde_json::from_str(include_str!("english_channel_data/channel.json")).unwrap(),
+            channel,
             metadata:serde_json::from_str(include_str!("english_channel_data/metadata.json")).unwrap(),
             policy:serde_json::from_str(include_str!("english_channel_data/policy.json")).unwrap(),
+            char_probs, ins_f32, min_del_f32, trans_f32,
             cache:Mutex::new(VecDeque::new())}
     }
     fn proposals(&self,input:&str)->Result<Proposals,String> {
@@ -136,6 +198,16 @@ impl Decoder {
     pub fn english_log_mass(&self, logp: &[f32]) -> f64 {
         logsum(self.english_ids.iter().map(|&i| logp[i] as f64))
     }
+    pub fn prepare_sub_table(&self, input: &str, geometry: &[f32], points: &[f32]) -> (Vec<[f32; 29]>, bool) {
+        crate::touch::SpatialTouchModel::embedded().sub_table(
+            input.as_bytes(),
+            geometry,
+            points,
+            &self.channel.substitution,
+            &self.char_probs,
+        )
+    }
+    #[allow(dead_code)]
     pub fn edit_cost(&self, observed: &str, intended: &str) -> f64 {
         let obs = observed.as_bytes();
         let int = intended.as_bytes();
@@ -144,21 +216,104 @@ impl Decoder {
         }
         self.channel.cost(obs, int)
     }
+    pub fn edit_cost_with_sub(&self, observed: &str, intended: &str, sub_table: &[[f32; 29]]) -> f64 {
+        let obs = observed.as_bytes();
+        let int = intended.as_bytes();
+        if obs.len() > 32 || int.len() > 32 {
+            return 20.0;
+        }
+        self.channel.cost_with_sub(obs, int, sub_table)
+    }
+    pub fn weighted_matches(
+        &self,
+        index: &crate::spelling_index::SpellingIndex,
+        input: &str,
+        sub_table: &[[f32; 29]],
+        has_touch: bool,
+        completions: bool,
+    ) -> Result<Vec<(usize, u8)>, String> {
+        let base_radius: u8 = if input.len() >= 6 { 3 } else if input.len() >= 4 { 2 } else { 1 };
+        let max_edits: u8 = match input.len() {
+            0..=2 => 1,
+            3 => 2,
+            4..=5 => 3,
+            _ => 4,
+        };
+        let max_cost = crate::touch::SpatialTouchModel::embedded().cost_budget(input.len(), has_touch);
+        index.matches_weighted(
+            input,
+            sub_table,
+            &self.ins_f32,
+            &self.min_del_f32,
+            &self.trans_f32,
+            max_cost,
+            base_radius,
+            max_edits,
+            completions,
+        )
+    }
     pub fn space_deletion_cost(&self) -> f64 {
         self.channel.deletion[28][0]
     }
     pub fn space_substitution_cost(&self, observed: u8) -> f64 {
         self.channel.substitution[28][char_id(observed.to_ascii_lowercase())]
     }
-    pub fn correction(&self,left:&str,input:&str,logp:&[f32])->Result<Option<String>,String> {
-        // Mixed-language contexts retain their separately calibrated decoder.
-        if left.trim().is_empty() || left.chars().any(|c|matches!(c,'\u{3400}'..='\u{9fff}'|'\u{20000}'..='\u{323af}')) ||
+    #[allow(dead_code)]
+    pub fn correction(&self, left: &str, input: &str, logp: &[f32]) -> Result<Option<String>, String> {
+        self.correction_with_sub(left, input, logp, &[], false)
+    }
+    pub fn correction_with_sub(
+        &self,
+        left: &str,
+        input: &str,
+        logp: &[f32],
+        sub_table: &[[f32; 29]],
+        has_touch: bool,
+    ) -> Result<Option<String>, String> {
+        // Mixed-language CJK contexts retain their separately calibrated decoder.
+        // At BOS (empty left), allow the 169k channel only when touch evidence is present
+        // or the input is unknown in the dictionary, so BOS clean-text preservation stays intact.
+        let is_bos = left.trim().is_empty();
+        if left.chars().any(|c|matches!(c,'\u{3400}'..='\u{9fff}'|'\u{20000}'..='\u{323af}')) ||
             !(2..=32).contains(&input.len()) || input.split('\'').any(|s|s.is_empty() || !s.bytes().all(|c|c.is_ascii_lowercase())) {return Ok(None);}
-        let pairs=self.proposals(input)?;
+        let literal_entry = self.words.binary_search_by(|w|w.text.as_str().cmp(input)).ok();
+        if is_bos && literal_entry.is_some() && !has_touch {
+            return Ok(None);
+        }
+        let pairs: Vec<(usize, f64)> = if has_touch && sub_table.len() == input.len() {
+            let max_edits: u8 = match input.len() { 0..=2 => 1, 3 => 2, 4..=5 => 3, _ => 4 };
+            let base_radius: u8 = match input.len() { 0..=2 => 1, 3 => 2, 4..=5 => 2, _ => 3 };
+            let max_cost = crate::touch::SpatialTouchModel::embedded().cost_budget(input.len(), true);
+            let mut raw_pairs = Vec::new();
+            for (id, _) in self.index.matches_weighted(
+                input, sub_table, &self.ins_f32, &self.min_del_f32, &self.trans_f32,
+                max_cost, base_radius, max_edits, false,
+            )? {
+                crate::suggestion_request::check()?;
+                let word = &self.words[id];
+                if word.text != input {
+                    raw_pairs.push((id, self.channel.cost_with_sub(input.as_bytes(), word.text.as_bytes(), sub_table)));
+                }
+            }
+            let mut selected = Vec::new();
+            for tau in [0.25, 0.5, 1.0, 2.0] {
+                let mut order: Vec<_> = (0..raw_pairs.len()).collect();
+                order.sort_unstable_by(|&a, &b| {
+                    let score = |j: usize| self.words[raw_pairs[j].0].log_frequency - tau * raw_pairs[j].1;
+                    score(b).total_cmp(&score(a)).then(raw_pairs[a].0.cmp(&raw_pairs[b].0))
+                });
+                selected.extend(order.into_iter().take(64));
+            }
+            selected.sort_unstable();
+            selected.dedup();
+            selected.into_iter().map(|i| raw_pairs[i]).collect()
+        } else {
+            self.proposals(input)?.as_ref().clone()
+        };
         if pairs.is_empty() {return Ok(None);}
         let mass=logsum(self.english_ids.iter().map(|&i|logp[i] as f64));
         let gain=|ids:&[usize],prior:f64| ((logsum(ids.iter().map(|&i|logp[i] as f64))-mass-prior+self.metadata.english_log_mass) as f32) as f64;
-        let mut literal_frequency=self.words.binary_search_by(|w|w.text.as_str().cmp(input)).ok().map(|i|self.words[i].log_frequency.exp());
+        let mut literal_frequency=literal_entry.map(|i|self.words[i].log_frequency.exp());
         let literal_gain=if let Some((ids,prior))=self.neural.get(input) {
             if literal_frequency.is_none() {literal_frequency=Some((prior-self.metadata.english_log_mass).exp()*self.metadata.total_frequency);}
             gain(ids,*prior)

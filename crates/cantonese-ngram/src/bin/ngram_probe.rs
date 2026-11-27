@@ -53,10 +53,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut result = if let Some(typed) = x["typed"].as_str() {
             let limit = x["spelling_limit"].as_u64().unwrap_or(8).min(4096) as usize;
             let floats=|key:&str|->Vec<f32> { x[key].as_array().map(|a|a.iter().map(|v|v.as_f64().map(|n|n as f32).unwrap_or(f32::NAN)).collect()).unwrap_or_default() };
-            let geometry=floats("touch_geometry"); let points=floats("touch_points");
+            let mut geometry = floats("touch_geometry");
+            if geometry.is_empty() { geometry = floats("centers"); }
+            if geometry.is_empty() { geometry = floats("geometry"); }
+            let mut points = floats("touch_points");
+            if points.is_empty() { points = floats("points"); }
             let canonical=typed.to_ascii_lowercase();
             let touch=touch_model.as_ref().and_then(|m|m.prepare(&canonical,&geometry,&points));
-            serde_json::to_value(lm.english_suggestions_with_touch(left,typed,limit,touch.as_ref()).map_err(io::Error::other)?)?
+            serde_json::to_value(lm.english_suggestions_with_coords(left,typed,limit,&geometry,&points,touch.as_ref()).map_err(io::Error::other)?)?
         } else if let Some(code) = x["code"].as_str() {
             let engine = quick.as_mut().ok_or("Quick assets required")?;
             let mode = format!("{:?}", engine.lm.mode(left, right));

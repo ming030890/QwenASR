@@ -127,6 +127,172 @@ impl SpellingIndex {
         out.dedup_by_key(|entry| entry.0);
         Ok(out)
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fuzzy_weighted(
+        &self,
+        node: usize,
+        input: &[u8],
+        input_ids: &[u8; 32],
+        sub_costs: &[[f32; 29]],
+        ins_costs: &[f32; 32],
+        min_del: &[f32; 29],
+        trans: &[[f32; 29]; 29],
+        max_cost: f32,
+        base_radius: u8,
+        max_edits: u8,
+        depth: usize,
+        last_letter: u8,
+        last_cid: usize,
+        prev_cost: &[f32; 33],
+        before_prev_cost: &[f32; 33],
+        prev_osa: &[u8; 33],
+        before_prev_osa: &[u8; 33],
+        out: &mut Vec<(usize, u8)>,
+    ) -> Result<(), String> {
+        crate::suggestion_request::check()?;
+        let n = input.len();
+        for edge in self.children(node) {
+            let cid = match edge.letter {
+                b'a'..=b'z' => (edge.letter - b'a' + 1) as usize,
+                b'\'' => 27,
+                b' ' => 28,
+                _ => 0,
+            };
+            let del_c = min_del[cid];
+            let mut cur_cost = [0.0f32; 33];
+            let mut cur_osa = [0u8; 33];
+            cur_cost[0] = prev_cost[0] + del_c;
+            cur_osa[0] = (depth + 1).min(255) as u8;
+            let mut row_min_cost = cur_cost[0];
+            let mut row_min_osa = cur_osa[0];
+            for j in 1..=n {
+                let mut c = (prev_cost[j] + del_c)
+                    .min(cur_cost[j - 1] + ins_costs[j - 1])
+                    .min(prev_cost[j - 1] + sub_costs[j - 1][cid]);
+                let mut o = (prev_osa[j].saturating_add(1))
+                    .min(cur_osa[j - 1].saturating_add(1))
+                    .min(prev_osa[j - 1].saturating_add(u8::from(edge.letter != input[j - 1])));
+                if depth > 0 && j > 1 && edge.letter == input[j - 2] && last_letter == input[j - 1] {
+                    c = c.min(before_prev_cost[j - 2] + trans[last_cid][cid]);
+                    o = o.min(before_prev_osa[j - 2].saturating_add(1));
+                }
+                cur_cost[j] = c;
+                cur_osa[j] = o;
+                if c < row_min_cost {
+                    row_min_cost = c;
+                }
+                if o < row_min_osa {
+                    row_min_osa = o;
+                }
+            }
+            let keep_by_cost = row_min_cost <= max_cost && row_min_osa <= max_edits;
+            let keep_by_osa = row_min_osa <= base_radius;
+            if !keep_by_cost && !keep_by_osa {
+                continue;
+            }
+            let terminal = self.nodes[edge.child as usize].terminal;
+            if terminal != NONE {
+                let end_osa = cur_osa[n];
+                let end_cost = cur_cost[n];
+                if end_osa <= base_radius || (end_cost <= max_cost && end_osa <= max_edits) {
+                    out.push((terminal as usize, end_osa));
+                }
+            }
+            if depth + 1 < 32 {
+                self.fuzzy_weighted(
+                    edge.child as usize,
+                    input,
+                    input_ids,
+                    sub_costs,
+                    ins_costs,
+                    min_del,
+                    trans,
+                    max_cost,
+                    base_radius,
+                    max_edits,
+                    depth + 1,
+                    edge.letter,
+                    cid,
+                    &cur_cost,
+                    prev_cost,
+                    &cur_osa,
+                    prev_osa,
+                    out,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Weighted Damerau-Levenshtein trie search with admissible lower-bound pruning.
+    /// Returns every word matching either `osa <= base_radius` OR (`weighted_cost <= max_cost`
+    /// and `osa <= max_edits`), plus prefix completions when `completions` is true.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matches_weighted(
+        &self,
+        input: &str,
+        sub_costs: &[[f32; 29]],
+        ins_mat: &[[f32; 29]; 29],
+        min_del: &[f32; 29],
+        trans: &[[f32; 29]; 29],
+        max_cost: f32,
+        base_radius: u8,
+        max_edits: u8,
+        completions: bool,
+    ) -> Result<Vec<(usize, u8)>, String> {
+        let mut out = Vec::new();
+        let bytes = input.as_bytes();
+        let n = bytes.len();
+        if n == 0 || n > 32 || sub_costs.len() != n {
+            return Ok(out);
+        }
+        if completions {
+            if let Some(node) = self.prefix(bytes) {
+                self.descendants(node, &mut out)?;
+            }
+        }
+        let mut input_ids = [0u8; 32];
+        let mut ins_costs = [0.0f32; 32];
+        let mut prev_cost = [0.0f32; 33];
+        let mut prev_osa = [0u8; 33];
+        for j in 0..n {
+            let cid = match bytes[j] {
+                b'a'..=b'z' => bytes[j] - b'a' + 1,
+                b'\'' => 27,
+                b' ' => 28,
+                _ => 0,
+            };
+            input_ids[j] = cid;
+            let p = if j > 0 { input_ids[j - 1] as usize } else { 0 };
+            ins_costs[j] = ins_mat[p][cid as usize];
+            prev_cost[j + 1] = prev_cost[j] + ins_costs[j];
+            prev_osa[j + 1] = (j + 1) as u8;
+        }
+        self.fuzzy_weighted(
+            0,
+            bytes,
+            &input_ids,
+            sub_costs,
+            &ins_costs,
+            min_del,
+            trans,
+            max_cost,
+            base_radius,
+            max_edits,
+            0,
+            0,
+            0,
+            &prev_cost,
+            &[0.0f32; 33],
+            &prev_osa,
+            &[0u8; 33],
+            &mut out,
+        )?;
+        out.sort_unstable();
+        out.dedup_by_key(|entry| entry.0);
+        Ok(out)
+    }
 }
 #[cfg(test)]
 mod tests {

@@ -37,19 +37,35 @@ pub extern "system" fn Java_com_madeinhk_cantonesevoicekeyboard_english_NativeSu
     if let Some(token)=requests().lock().unwrap().remove(&id) {token.store(true,Ordering::Release);}
 }
 
+fn read_opt_float_array(env: &JNIEnv, arr: &JFloatArray) -> Result<Vec<f32>, String> {
+    if arr.is_null() {
+        return Ok(Vec::new());
+    }
+    let len = env.get_array_length(arr).map_err(|e| e.to_string())? as usize;
+    if len == 0 || len > 512 {
+        return Ok(Vec::new());
+    }
+    let mut buf = vec![0.0f32; len];
+    env.get_float_array_region(arr, 0, &mut buf).map_err(|e| e.to_string())?;
+    Ok(buf)
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_madeinhk_cantonesevoicekeyboard_english_NativeSharedSuggestions_nativeCompose(
     mut env:JNIEnv,_class:JClass,handle:jlong,request:jlong,version:jint,code:JString,left:JString,right:JString,english:jni::sys::jboolean,
+    centers:JFloatArray,points:JFloatArray,
 )->jstring {
     let result=(||->Result<String,String> {
         let token=requests().lock().map_err(|_|"Request registry poisoned")?.get(&request).cloned().ok_or("Suggestion request cancelled")?;
         let code:String=env.get_string(&code).map_err(|e|e.to_string())?.into();
         let left:String=env.get_string(&left).map_err(|e|e.to_string())?.into();
         let right:String=env.get_string(&right).map_err(|e|e.to_string())?.into();
+        let centers_buf=read_opt_float_array(&env,&centers)?;
+        let points_buf=read_opt_float_array(&env,&points)?;
         if ![0,3,5].contains(&version) {return Err("Invalid composing request".into());}
         let engine=engines().lock().map_err(|_|"Registry poisoned")?.get(&handle).cloned().ok_or("Closed shared engine")?;
         let mut engine=engine.quick.lock().map_err(|_|"Shared engine poisoned")?;
-        crate::suggestion_request::run(token,||serde_json::to_string(&crate::suggestions::compose(&mut engine,version as u32,&code,&left,&right,english!=0)?).map_err(|e|e.to_string()))
+        crate::suggestion_request::run(token,||serde_json::to_string(&crate::suggestions::compose_with_touch(&mut engine,version as u32,&code,&left,&right,english!=0,&centers_buf,&points_buf)?).map_err(|e|e.to_string()))
     })();
     match result {
         Ok(json)=>env.new_string(json).map(|s|s.into_raw()).unwrap_or(std::ptr::null_mut()),
@@ -61,6 +77,7 @@ pub extern "system" fn Java_com_madeinhk_cantonesevoicekeyboard_english_NativeSh
 pub extern "system" fn Java_com_madeinhk_cantonesevoicekeyboard_english_NativeSharedSuggestions_nativePreview(
     mut env: JNIEnv, _class: JClass, handle: jlong, request: jlong, version: jint,
     code: JString, left: JString, right: JString, english: jni::sys::jboolean,
+    centers: JFloatArray, points: JFloatArray,
 ) -> jstring {
     let result = (|| -> Result<String, String> {
         let token = requests().lock().map_err(|_| "Request registry poisoned")?
@@ -68,12 +85,14 @@ pub extern "system" fn Java_com_madeinhk_cantonesevoicekeyboard_english_NativeSh
         let code: String = env.get_string(&code).map_err(|e| e.to_string())?.into();
         let left: String = env.get_string(&left).map_err(|e| e.to_string())?.into();
         let right: String = env.get_string(&right).map_err(|e| e.to_string())?.into();
+        let centers_buf = read_opt_float_array(&env, &centers)?;
+        let points_buf = read_opt_float_array(&env, &points)?;
         if ![0, 3, 5].contains(&version) { return Err("Invalid preview request".into()); }
         let engine = engines().lock().map_err(|_| "Registry poisoned")?
             .get(&handle).cloned().ok_or("Closed shared engine")?;
         let mut engine = engine.preview.lock().map_err(|_| "Preview engine poisoned")?;
         crate::suggestion_request::run(token, || serde_json::to_string(
-            &crate::suggestions::preview(&mut engine, version as u32, &code, &left, &right, english != 0)?
+            &crate::suggestions::preview_with_touch(&mut engine, version as u32, &code, &left, &right, english != 0, &centers_buf, &points_buf)?
         ).map_err(|e| e.to_string()))
     })();
     match result {
@@ -86,19 +105,22 @@ pub extern "system" fn Java_com_madeinhk_cantonesevoicekeyboard_english_NativeSh
 #[no_mangle]
 pub extern "system" fn Java_com_madeinhk_cantonesevoicekeyboard_english_NativeSharedSuggestions_nativeBoundary(
     mut env: JNIEnv, _class: JClass, handle: jlong, request: jlong, code: JString, left: JString,
+    centers: JFloatArray, points: JFloatArray,
 ) -> jstring {
     let result = (|| -> Result<String, String> {
         let token = requests().lock().map_err(|_| "Request registry poisoned")?
             .get(&request).cloned().ok_or("Suggestion request cancelled")?;
         let code: String = env.get_string(&code).map_err(|e| e.to_string())?.into();
         let left: String = env.get_string(&left).map_err(|e| e.to_string())?.into();
+        let centers_buf = read_opt_float_array(&env, &centers)?;
+        let points_buf = read_opt_float_array(&env, &points)?;
         if code.len() > 128 { return Err("English input too long".into()); }
         let engine = engines().lock().map_err(|_| "Registry poisoned")?
             .get(&handle).cloned().ok_or("Closed shared engine")?;
         let mut english = engine.english.lock().map_err(|_| "Shared engine poisoned")?;
         crate::suggestion_request::run(token, || {
             let model = english.neural.as_mut().ok_or("Shared model missing")?;
-            serde_json::to_string(&model.english_suggestions(&left, &code, 8)?).map_err(|e| e.to_string())
+            serde_json::to_string(&model.english_suggestions_with_coords(&left, &code, 8, &centers_buf, &points_buf, None)?).map_err(|e| e.to_string())
         })
     })();
     match result {
@@ -151,15 +173,17 @@ pub extern "system" fn Java_com_madeinhk_cantonesevoicekeyboard_english_SharedLm
 /// Typo generation and contextual ranking use the same vocabulary/weights as Quick.
 #[no_mangle]
 pub extern "system" fn Java_com_madeinhk_cantonesevoicekeyboard_english_SharedLmEnglishEngine_nativeSuggest(
-    mut env:JNIEnv,_class:JClass,handle:jlong,left:JString,typed:JString,
+    mut env:JNIEnv,_class:JClass,handle:jlong,left:JString,typed:JString,centers:JFloatArray,points:JFloatArray,
 ) -> jstring {
     let result=(||->Result<String,String> {
         let left:String=env.get_string(&left).map_err(|e|e.to_string())?.into();
         let typed:String=env.get_string(&typed).map_err(|e|e.to_string())?.into();
+        let centers_buf=read_opt_float_array(&env,&centers)?;
+        let points_buf=read_opt_float_array(&env,&points)?;
         let engine=engines().lock().map_err(|_|"Registry poisoned")?.get(&handle).cloned().ok_or("Closed shared engine")?;
         let mut engine=engine.english.lock().map_err(|_|"Shared engine poisoned")?;
         let model=engine.neural.as_mut().ok_or("Shared model missing")?;
-        serde_json::to_string(&model.english_suggestions(&left,&typed,8)?).map_err(|e|e.to_string())
+        serde_json::to_string(&model.english_suggestions_with_coords(&left,&typed,8,&centers_buf,&points_buf,None)?).map_err(|e|e.to_string())
     })();
     match result {
         Ok(json)=>env.new_string(json).map(|s|s.into_raw()).unwrap_or(std::ptr::null_mut()),

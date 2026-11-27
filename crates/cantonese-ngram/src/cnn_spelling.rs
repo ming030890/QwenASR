@@ -21,7 +21,7 @@ fn policy() -> &'static AcceptancePolicy {
         let policy: AcceptancePolicy = serde_json::from_str(include_str!("english_acceptance.json"))
             .expect("Invalid compiled English acceptance policy");
         let inputs = policy.means.len();
-        assert!(matches!(inputs, 20 | 22 | 24 | 25) && policy.scales.len() == inputs &&
+        assert!(matches!(inputs, 20 | 22 | 24 | 25 | 26 | 27) && policy.scales.len() == inputs &&
             policy.w1.len() == 24 && policy.w1.iter().all(|row| row.len() == inputs) &&
             policy.scales.iter().all(|v| v.is_finite() && *v > 0.0),
             "Invalid compiled acceptance feature dimensions");
@@ -44,11 +44,13 @@ pub fn accept(
     completed: usize,
     score: f32,
     edits: u8,
-    runner: Option<(f32, u8, usize, &str)>,
+    runner: Option<(f32, u8, usize, &str, f64)>,
     literal: Option<f32>,
     mid_sentence_cap: bool,
     channel_cost: f64,
     channel_cost_margin: f64,
+    bayes_log_odds: Option<f64>,
+    has_touch: bool,
 ) -> bool {
     let policy = policy();
     if word.eq_ignore_ascii_case(typed) && word != typed {
@@ -61,20 +63,24 @@ pub fn accept(
     }
 
     let is_split = word.contains(' ');
-    let penalty = if is_split { 1.5 } else if completed > 0 { 0.0 } else { edit_penalty(typed.as_bytes(), word.as_bytes(), edits) };
-    let raw_score = (score + penalty) as f64;
+    // Exact Bayes score = raw_lm - channel_cost (+ touch_adj), so raw_lm = score + channel_cost.
+    let raw_score = (score as f64) + channel_cost;
 
-    let (raw_margin, pen_margin) = match runner {
-        Some((r_score, r_edits, r_completed, r_word)) => {
-            let r_split = r_word.contains(' ');
-            let r_penalty = if r_split { 1.5 } else if r_completed > 0 { 0.0 } else { edit_penalty(typed.as_bytes(), r_word.as_bytes(), r_edits) };
-            let r_raw = (r_score + r_penalty) as f64;
+    let (raw_margin, pen_margin, edit_margin) = match runner {
+        Some((r_score, r_edits, r_completed, _r_word, r_channel_cost)) => {
+            let r_raw = (r_score as f64) + r_channel_cost;
+            let best_eff = if completed > 0 { completed } else { edits as usize } as i32;
+            let runner_eff = if r_completed > 0 { r_completed } else { r_edits as usize } as i32;
+            let pm = bayes_log_odds
+                .unwrap_or(score as f64 - r_score as f64)
+                .clamp(-policy.margin_cap, policy.margin_cap);
             (
                 (raw_score - r_raw).min(policy.margin_cap),
-                (score as f64 - r_score as f64).min(policy.margin_cap),
+                pm,
+                (runner_eff - best_eff).clamp(-4, 4) as f64,
             )
         }
-        None => (policy.margin_cap, policy.margin_cap),
+        None => (policy.margin_cap, policy.margin_cap, 4.0),
     };
 
     let lit_score = literal.unwrap_or(0.0) as f64;
@@ -157,6 +163,8 @@ pub fn accept(
         if mid_sentence_cap { 1.0 } else { 0.0 },
         channel_cost.clamp(0.0, policy.margin_cap),
         channel_cost_margin.clamp(-policy.margin_cap, policy.margin_cap),
+        edit_margin,
+        if has_touch { 1.0 } else { 0.0 },
     ];
 
     let mut hidden = policy.b1;
@@ -307,6 +315,7 @@ pub fn qwerty_adjacent(a: u8, b: u8) -> bool {
     }
 }
 
+#[allow(dead_code)]
 pub fn edit_penalty(input: &[u8], word: &[u8], edits: u8) -> f32 {
     if edits == 0 {
         return 0.0;
@@ -382,13 +391,13 @@ mod tests {
 
     #[test]
     fn learned_acceptance_compares_the_literal_and_never_automatically_completes() {
-        assert!(accept("teh", false, "the", 0, -5., 1, Some((-15., 1, 0, "tea")), None, false, 1.5, 2.0));
-        assert!(!accept("name", true, "word", 0, -5., 1, Some((-15., 1, 0, "ward")), Some(-1.), false, 4.0, 0.5));
-        assert!(accept("hou", true, "you", 0, -3., 1, Some((-15., 1, 0, "how")), Some(-15.), false, 2.0, 1.5));
-        assert!(!accept("hou", true, "you", 0, -3., 1, Some((-15., 1, 0, "how")), None, false, 2.0, 1.5));
-        assert!(!accept("hel", false, "hello", 2, -5., 2, Some((-15., 0, 0, "help")), None, false, 6.0, 0.5));
-        assert!(!accept("name", false, "word", 0, -20., 1, Some((-20.1, 1, 0, "ward")), None, false, 4.0, 0.5));
-        assert!(!accept("a", false, "and", 0, -1., 0, Some((-20., 0, 0, "any")), None, false, 8.0, 0.0));
+        assert!(accept("teh", false, "the", 0, -5., 1, Some((-15., 1, 0, "tea", 3.5)), None, false, 1.5, 2.0, Some(10.0), false));
+        assert!(!accept("name", true, "word", 0, -5., 1, Some((-15., 1, 0, "ward", 4.5)), Some(-1.), false, 4.0, 0.5, Some(10.0), false));
+        assert!(accept("hou", true, "you", 0, -3., 1, Some((-15., 1, 0, "how", 3.5)), Some(-15.), false, 2.0, 1.5, Some(12.0), false));
+        assert!(!accept("hou", true, "you", 0, -3., 1, Some((-15., 1, 0, "how", 3.5)), None, false, 2.0, 1.5, Some(12.0), false));
+        assert!(!accept("hel", false, "hello", 2, -11., 2, Some((-21., 0, 0, "help", 6.5)), None, false, 6.0, 0.5, Some(10.0), false));
+        assert!(!accept("name", false, "word", 0, -20., 1, Some((-20.1, 1, 0, "ward", 4.5)), None, false, 4.0, 0.5, Some(0.1), false));
+        assert!(!accept("a", false, "and", 0, -1., 0, Some((-20., 0, 0, "any", 8.0)), None, false, 8.0, 0.0, Some(19.0), false));
     }
     #[test]
     fn fitted_costs_preserve_operation_order_without_a_position_prior() {

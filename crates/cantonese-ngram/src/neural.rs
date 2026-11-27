@@ -94,6 +94,15 @@ impl NeuralLanguageModel {
         let Self::Kblm(m) = self;
         m.generate_english_candidates(typed)
     }
+    pub fn generate_english_candidates_with_touch(
+        &self,
+        typed: &str,
+        geometry: &[f32],
+        points: &[f32],
+    ) -> Result<Option<crate::cnn::EnglishCandidatePool>, String> {
+        let Self::Kblm(m) = self;
+        m.generate_english_candidates_with_touch(typed, geometry, points)
+    }
     pub fn rank_english_candidates(
         &mut self,
         left: &str,
@@ -116,6 +125,18 @@ impl NeuralLanguageModel {
     ) -> Result<crate::cnn::EnglishSuggestions, String> {
         let Self::Kblm(m) = self;
         m.english_suggestions_with_touch(left, typed, limit, touch)
+    }
+    pub fn english_suggestions_with_coords(
+        &mut self,
+        left: &str,
+        typed: &str,
+        limit: usize,
+        geometry: &[f32],
+        points: &[f32],
+        touch: Option<&crate::touch::TouchScorer>,
+    ) -> Result<crate::cnn::EnglishSuggestions, String> {
+        let Self::Kblm(m) = self;
+        m.english_suggestions_with_coords(left, typed, limit, geometry, points, touch)
     }
     pub fn swipe_suggestions(
         &mut self,

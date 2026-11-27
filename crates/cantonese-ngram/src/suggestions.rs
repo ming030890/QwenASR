@@ -15,10 +15,23 @@ pub struct JoinedSuggestions {
 /// The authoritative composing request still runs unchanged on separate state.
 pub fn preview(engine: &mut QuickEngine, version: u32, code: &str, left: &str, right: &str,
     english_enabled: bool) -> Result<JoinedSuggestions, String> {
+    preview_with_touch(engine, version, code, left, right, english_enabled, &[], &[])
+}
+
+pub fn preview_with_touch(
+    engine: &mut QuickEngine,
+    version: u32,
+    code: &str,
+    left: &str,
+    right: &str,
+    english_enabled: bool,
+    geometry: &[f32],
+    points: &[f32],
+) -> Result<JoinedSuggestions, String> {
     crate::suggestion_request::check()?;
     let lattice = if version == 0 || code.is_empty() { None } else { Some(engine.generate_lattice(version,code)?) };
     let english_pool = if english_enabled && !code.is_empty() {
-        engine.lm.neural.as_ref().ok_or("Shared model missing")?.generate_english_candidates(code)?
+        engine.lm.neural.as_ref().ok_or("Shared model missing")?.generate_english_candidates_with_touch(code, geometry, points)?
     } else { None };
     crate::suggestion_request::generation_complete();
     let chinese = if let Some(lattice) = &lattice { engine.rank_preview_lattice(lattice,left,right)? } else { vec![] };
@@ -39,6 +52,19 @@ pub fn compose(
     left: &str,
     right: &str,
     english_enabled: bool,
+) -> Result<JoinedSuggestions, String> {
+    compose_with_touch(engine, version, code, left, right, english_enabled, &[], &[])
+}
+
+pub fn compose_with_touch(
+    engine: &mut QuickEngine,
+    version: u32,
+    code: &str,
+    left: &str,
+    right: &str,
+    english_enabled: bool,
+    geometry: &[f32],
+    points: &[f32],
 ) -> Result<JoinedSuggestions, String> {
     crate::suggestion_request::check()?;
     if code.is_empty() {
@@ -68,7 +94,7 @@ pub fn compose(
     }
     let lattice = if version == 0 { None } else { Some(engine.generate_lattice(version,code)?) };
     let english_pool = if english_enabled {
-        engine.lm.neural.as_ref().ok_or("Shared model missing")?.generate_english_candidates(code)?
+        engine.lm.neural.as_ref().ok_or("Shared model missing")?.generate_english_candidates_with_touch(code, geometry, points)?
     } else { None };
     crate::suggestion_request::generation_complete();
     let chinese = if let Some(lattice) = &lattice { engine.rank_lattice(lattice,left,right,true)? } else { vec![] };

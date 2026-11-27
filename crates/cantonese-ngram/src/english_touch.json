@@ -1,0 +1,37 @@
+{
+  "schema": "spatial-touch-channel-v1",
+  "degrees_of_freedom": 4.0,
+  "sigma_x": 0.176485,
+  "sigma_y": 0.123762,
+  "cognitive_lambda": 0.243853,
+  "text_cost_budgets": [
+    6.4945,
+    6.6732,
+    8.8827,
+    10.4176,
+    12.5199
+  ],
+  "touch_cost_budgets": [
+    6.8658,
+    6.6603,
+    7.9575,
+    10.5185,
+    10.943
+  ],
+  "fit_metadata": {
+    "source": "data/user_autocorrect/episodes_clean.jsonl",
+    "max_ts_exclusive": 1794766363619,
+    "train_episodes": 2175,
+    "train_taps": 8455,
+    "train_substitutions": 712,
+    "train_cond_nll": 0.344866,
+    "budget_quantile": 0.95,
+    "budget_buckets": [
+      "len_le_2",
+      "len_3",
+      "len_4",
+      "len_5",
+      "len_ge_6"
+    ]
+  }
+}

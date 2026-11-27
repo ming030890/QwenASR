@@ -1143,7 +1143,7 @@ impl KblmLanguageModel {
         SharedCausalLm::shared_suggest(self, left, prefix, limit, true)
     }
     pub fn english_suggestions(&mut self, left: &str, typed: &str, limit: usize) -> Result<EnglishSuggestions, String> {
-        self.english_suggestions_with_touch(left, typed, limit, None)
+        self.english_suggestions_with_coords(left, typed, limit, &[], &[], None)
     }
     pub fn english_suggestions_with_touch(
         &mut self,
@@ -1152,11 +1152,30 @@ impl KblmLanguageModel {
         limit: usize,
         touch: Option<&crate::touch::TouchScorer>,
     ) -> Result<EnglishSuggestions, String> {
-        let pool = self.generate_english_candidates(typed)?;
+        self.english_suggestions_with_coords(left, typed, limit, &[], &[], touch)
+    }
+    pub fn english_suggestions_with_coords(
+        &mut self,
+        left: &str,
+        typed: &str,
+        limit: usize,
+        geometry: &[f32],
+        points: &[f32],
+        touch: Option<&crate::touch::TouchScorer>,
+    ) -> Result<EnglishSuggestions, String> {
+        let pool = self.generate_english_candidates_with_touch(typed, geometry, points)?;
         self.rank_english_candidates(left, pool, limit, touch)
     }
     pub fn generate_english_candidates(&self, typed: &str) -> Result<Option<EnglishCandidatePool>, String> {
         SharedCausalLm::shared_generate_english_candidates(self, typed)
+    }
+    pub fn generate_english_candidates_with_touch(
+        &self,
+        typed: &str,
+        geometry: &[f32],
+        points: &[f32],
+    ) -> Result<Option<EnglishCandidatePool>, String> {
+        SharedCausalLm::shared_generate_english_candidates_with_touch(self, typed, geometry, points)
     }
     pub fn rank_english_candidates(
         &mut self,
