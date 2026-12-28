@@ -3713,6 +3713,127 @@ pub unsafe fn quantize_bf16_weights_to_int8(
     }
 }
 
+/// Groupwise-32 affine INT8 threaded argmax: find argmax(x @ W.T) directly from tied g32 embed_tokens.
+pub fn argmax_matvec_int8_affine_g32(
+    x: &[f32],
+    w_int8: &[i8],
+    w_scales: *const f32,
+    w_mins: *const f32,
+    has_mins: bool,
+    in_dim: usize,
+    out_dim: usize,
+) -> usize {
+    let _pg = ProfileGuard::new(&PROF.output_head);
+    debug_assert_eq!(in_dim % 32, 0);
+    let groups = in_dim / 32;
+    let mut x_int8 = vec![0i8; in_dim];
+    let mut x_g_scales = vec![0.0f32; groups];
+    let mut x_g_sums = vec![0.0f32; groups];
+    for g in 0..groups {
+        let base = g * 32;
+        let mut amax = 0.0f32;
+        let mut s = 0.0f32;
+        for i in 0..32 {
+            let v = x[base + i];
+            s += v;
+            let a = v.abs();
+            if a > amax {
+                amax = a;
+            }
+        }
+        x_g_sums[g] = s;
+        if amax > 0.0 {
+            let sc = amax / 127.0;
+            let inv = 127.0 / amax;
+            x_g_scales[g] = sc;
+            for i in 0..32 {
+                x_int8[base + i] = (x[base + i] * inv).round().clamp(-127.0, 127.0) as i8;
+            }
+        }
+    }
+
+    let n_threads = get_num_threads();
+    #[cfg(target_arch = "aarch64")]
+    {
+        if n_threads <= 1 {
+            let (best, _) = unsafe {
+                neon::argmax_int8_affine_g32_range(
+                    x_int8.as_ptr(),
+                    x_g_scales.as_ptr(),
+                    x_g_sums.as_ptr(),
+                    w_int8.as_ptr(),
+                    w_scales,
+                    w_mins,
+                    has_mins,
+                    in_dim,
+                    0,
+                    out_dim,
+                )
+            };
+            return best;
+        }
+
+        let mut best_indices = [0usize; MAX_THREADS];
+        let mut best_vals = [-1e30f32; MAX_THREADS];
+
+        let xi_ptr = x_int8.as_ptr() as usize;
+        let xs_ptr = x_g_scales.as_ptr() as usize;
+        let xsum_ptr = x_g_sums.as_ptr() as usize;
+        let wi_ptr = w_int8.as_ptr() as usize;
+        let ws_ptr = w_scales as usize;
+        let wm_ptr = w_mins as usize;
+        let bi_ptr = best_indices.as_mut_ptr() as usize;
+        let bv_ptr = best_vals.as_mut_ptr() as usize;
+
+        parallel_for(|tid, nt| {
+            let chunk = out_dim.div_ceil(nt);
+            let start = tid * chunk;
+            let end = (start + chunk).min(out_dim);
+            if start >= end {
+                unsafe {
+                    *(bv_ptr as *mut f32).add(tid) = -1e30;
+                    *(bi_ptr as *mut usize).add(tid) = 0;
+                }
+                return;
+            }
+            let (best, best_val) = unsafe {
+                neon::argmax_int8_affine_g32_range(
+                    xi_ptr as *const i8,
+                    xs_ptr as *const f32,
+                    xsum_ptr as *const f32,
+                    wi_ptr as *const i8,
+                    ws_ptr as *const f32,
+                    wm_ptr as *const f32,
+                    has_mins,
+                    in_dim,
+                    start,
+                    end,
+                )
+            };
+            unsafe {
+                *(bi_ptr as *mut usize).add(tid) = best;
+                *(bv_ptr as *mut f32).add(tid) = best_val;
+            }
+        });
+
+        let mut best = best_indices[0];
+        let mut best_val = best_vals[0];
+        for i in 1..n_threads {
+            if best_vals[i] > best_val {
+                best_val = best_vals[i];
+                best = best_indices[i];
+            }
+        }
+        best
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = (w_int8, w_scales, w_mins, has_mins, out_dim, n_threads, x_int8, x_g_scales, x_g_sums);
+        unimplemented!("INT8 g32 affine argmax only implemented for aarch64")
+    }
+}
+
 /// INT8 threaded argmax: find argmax(x @ W.T) using INT8 quantized weights.
 pub fn argmax_matvec_int8(
     x: &[f32],

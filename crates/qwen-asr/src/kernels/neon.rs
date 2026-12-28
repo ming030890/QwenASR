@@ -1053,6 +1053,92 @@ pub unsafe fn matvec_int8(
 /// # Safety
 /// Uses NEON SDOT via inline asm. in_dim should be a multiple of 16 for best perf.
 #[cfg(target_arch = "aarch64")]
+pub unsafe fn argmax_int8_affine_g32_range(
+    x_int8: *const i8,
+    x_g_scales: *const f32,
+    x_g_sums: *const f32,
+    w_int8: *const i8,
+    w_scales: *const f32,
+    w_mins: *const f32,
+    has_mins: bool,
+    in_dim: usize,
+    start: usize,
+    end: usize,
+) -> (usize, f32) {
+    let groups = in_dim / 32;
+    let mut best = start;
+    let mut best_val = -1e30f32;
+    let mut o = start;
+
+    while o + 1 < end {
+        let w0 = w_int8.add(o * in_dim);
+        let w1 = w_int8.add((o + 1) * in_dim);
+        let s0_base = w_scales.add(o * groups);
+        let s1_base = w_scales.add((o + 1) * groups);
+        let m0_base = if has_mins { w_mins.add(o * groups) } else { std::ptr::null() };
+        let m1_base = if has_mins { w_mins.add((o + 1) * groups) } else { std::ptr::null() };
+
+        let mut val0 = 0.0f32;
+        let mut val1 = 0.0f32;
+        for g in 0..groups {
+            let k = g * 32;
+            let x0 = vld1q_s8(x_int8.add(k));
+            let x1 = vld1q_s8(x_int8.add(k + 16));
+            let xs = *x_g_scales.add(g);
+            let xsum = *x_g_sums.add(g);
+
+            let a0 = sdot_s32(sdot_s32(vdupq_n_s32(0), x0, vld1q_s8(w0.add(k))), x1, vld1q_s8(w0.add(k + 16)));
+            let a1 = sdot_s32(sdot_s32(vdupq_n_s32(0), x0, vld1q_s8(w1.add(k))), x1, vld1q_s8(w1.add(k + 16)));
+
+            let sw0 = std::ptr::read_unaligned(s0_base.add(g));
+            let sw1 = std::ptr::read_unaligned(s1_base.add(g));
+            val0 += (vaddvq_s32(a0) as f32) * (xs * sw0);
+            val1 += (vaddvq_s32(a1) as f32) * (xs * sw1);
+            if has_mins {
+                let mw0 = std::ptr::read_unaligned(m0_base.add(g));
+                let mw1 = std::ptr::read_unaligned(m1_base.add(g));
+                val0 += xsum * (128.0 * sw0 + mw0);
+                val1 += xsum * (128.0 * sw1 + mw1);
+            }
+        }
+        if val0 > best_val {
+            best_val = val0;
+            best = o;
+        }
+        if val1 > best_val {
+            best_val = val1;
+            best = o + 1;
+        }
+        o += 2;
+    }
+
+    while o < end {
+        let w0 = w_int8.add(o * in_dim);
+        let s0_base = w_scales.add(o * groups);
+        let m0_base = if has_mins { w_mins.add(o * groups) } else { std::ptr::null() };
+        let mut val0 = 0.0f32;
+        for g in 0..groups {
+            let k = g * 32;
+            let x0 = vld1q_s8(x_int8.add(k));
+            let x1 = vld1q_s8(x_int8.add(k + 16));
+            let a0 = sdot_s32(sdot_s32(vdupq_n_s32(0), x0, vld1q_s8(w0.add(k))), x1, vld1q_s8(w0.add(k + 16)));
+            let sw0 = std::ptr::read_unaligned(s0_base.add(g));
+            val0 += (vaddvq_s32(a0) as f32) * (*x_g_scales.add(g) * sw0);
+            if has_mins {
+                let mw0 = std::ptr::read_unaligned(m0_base.add(g));
+                val0 += *x_g_sums.add(g) * (128.0 * sw0 + mw0);
+            }
+        }
+        if val0 > best_val {
+            best_val = val0;
+            best = o;
+        }
+        o += 1;
+    }
+    (best, best_val)
+}
+
+#[cfg(target_arch = "aarch64")]
 pub unsafe fn argmax_int8_range(
     x_int8: *const i8,
     x_scale: f32,

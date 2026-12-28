@@ -58,12 +58,27 @@ impl std::ops::Deref for Int8Buf {
 pub(crate) struct PackedInt8Buf {
     ptr: *const i8,
     len: usize,
+    #[cfg(feature = "kleidiai")]
+    pub(crate) format: kernels::KleidiAiFormat,
 }
 
 impl PackedInt8Buf {
     #[cfg(feature = "kleidiai")]
     pub(crate) fn from_mmap(ptr: *const i8, len: usize) -> Self {
-        Self { ptr, len }
+        Self {
+            ptr,
+            len,
+            format: kernels::KleidiAiFormat::Int8I8mm,
+        }
+    }
+
+    #[cfg(feature = "kleidiai")]
+    pub(crate) fn from_mmap_with_format(
+        ptr: *const i8,
+        len: usize,
+        format: kernels::KleidiAiFormat,
+    ) -> Self {
+        Self { ptr, len, format }
     }
 }
 
@@ -1071,6 +1086,13 @@ impl Decoder {
                 Some(Int8Buf::from_mmap(ptr, len)),
                 Some(load_f32(ms, "thinker.lm_head.weight_int8_scale")?),
             ),
+            _ if cfg.classify_num == 0
+                && tok_embeddings_int8.is_some()
+                && tok_embeddings_int8_group_size == 32 =>
+            {
+                // Tied g32 affine INT8 embeddings serve both lookup and lm_head argmax
+                (None, None)
+            }
             _ => {
                 let lm_weight = lm_head_bf16.unwrap_or(tok_embeddings_bf16_opt?);
                 let (lm_int8, lm_scales) =
@@ -2189,6 +2211,34 @@ pub fn decoder_forward(
             );
         }
         return best;
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    if decoder.lm_head_int8.is_none()
+        && decoder.tok_embeddings_int8_group_size == 32
+    {
+        if let Some(ref emb_int8) = decoder.tok_embeddings_int8 {
+            let active_rows = decoder
+                .tok_embeddings_active_ids
+                .as_ref()
+                .map_or(lm_out_dim, Vec::len);
+            let has_mins = decoder.tok_embeddings_int8_mins_len
+                == decoder.tok_embeddings_int8_scales_len
+                && decoder.tok_embeddings_int8_mins_len > 0;
+            let best_row = kernels::argmax_matvec_int8_affine_g32(
+                &bufs.x[..dim],
+                emb_int8,
+                decoder.tok_embeddings_int8_scales,
+                decoder.tok_embeddings_int8_mins,
+                has_mins,
+                dim,
+                active_rows,
+            );
+            return decoder
+                .tok_embeddings_active_ids
+                .as_ref()
+                .map_or(best_row as i32, |ids| ids[best_row]);
+        }
     }
 
     let lm_weight = decoder.lm_head_bf16.unwrap_or(decoder.tok_embeddings_bf16);

@@ -244,22 +244,33 @@ fn load_bf16_or_int8(
         None => {
             #[cfg(feature = "kleidiai")]
             {
-                let packed_name = format!("{name}_kleidiai_i8mm_packed");
-                if let Some((ptr, len)) = ms.get_i8_ptr(&packed_name) {
-                    let expected = kernels::kleidiai_packed_rhs_size(in_dim, out_dim);
-                    if len != expected {
-                        eprintln!(
-                            "encoder: invalid packed matrix {packed_name}: got {len}, expected {expected}"
-                        );
-                        return None;
+                const FORMATS: [kernels::KleidiAiFormat; 7] = [
+                    kernels::KleidiAiFormat::Int4Cx,
+                    kernels::KleidiAiFormat::Int4C32Bl128Nr4,
+                    kernels::KleidiAiFormat::Int4C32Bl64Nr4,
+                    kernels::KleidiAiFormat::Int4C32Bl128,
+                    kernels::KleidiAiFormat::Int4C32Bl64,
+                    kernels::KleidiAiFormat::Int4C32Bl32,
+                    kernels::KleidiAiFormat::Int8I8mm,
+                ];
+                for fmt in FORMATS {
+                    let packed_name = format!("{name}{}", fmt.suffix());
+                    if let Some((ptr, len)) = ms.get_i8_ptr(&packed_name) {
+                        let expected = kernels::kleidiai_packed_rhs_size_for(fmt, in_dim, out_dim);
+                        if len != expected {
+                            eprintln!(
+                                "encoder: invalid packed matrix {packed_name}: got {len}, expected {expected}"
+                            );
+                            return None;
+                        }
+                        return Some((
+                            std::ptr::null(),
+                            None,
+                            Some(PackedInt8Buf::from_mmap_with_format(ptr, len, fmt)),
+                            Vec::new(),
+                            0,
+                        ));
                     }
-                    return Some((
-                        std::ptr::null(),
-                        None,
-                        Some(PackedInt8Buf::from_mmap(ptr, len)),
-                        Vec::new(),
-                        0,
-                    ));
                 }
             }
             eprintln!("encoder: weight not found: {name}");
@@ -355,7 +366,15 @@ fn linear_i8mm(
 ) -> bool {
     #[cfg(feature = "kleidiai")]
     if let Some(packed) = packed {
-        kernels::linear_nobias_int8_kleidiai(y, x, packed.as_ref(), seq_len, in_dim, out_dim);
+        kernels::linear_nobias_kleidiai_packed(
+            packed.format,
+            y,
+            x,
+            packed.as_ref(),
+            seq_len,
+            in_dim,
+            out_dim,
+        );
         return true;
     }
     #[cfg(not(feature = "kleidiai"))]
