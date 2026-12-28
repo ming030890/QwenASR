@@ -103,17 +103,18 @@ pub struct DecLayer {
     pub down_int8: Int8Buf,
     pub down_int8_scales: Vec<f32>,
     #[cfg(feature = "kleidiai")]
-    wq_kleidiai: Option<PackedInt8Buf>,
+    wq_kleidiai: Option<(PackedInt8Buf, kernels::KleidiAiFormat)>,
     #[cfg(feature = "kleidiai")]
-    wk_kleidiai: Option<PackedInt8Buf>,
+    wk_kleidiai: Option<(PackedInt8Buf, kernels::KleidiAiFormat)>,
     #[cfg(feature = "kleidiai")]
-    wv_kleidiai: Option<PackedInt8Buf>,
+    wv_kleidiai: Option<(PackedInt8Buf, kernels::KleidiAiFormat)>,
     #[cfg(feature = "kleidiai")]
-    wo_kleidiai: Option<PackedInt8Buf>,
+    wo_kleidiai: Option<(PackedInt8Buf, kernels::KleidiAiFormat)>,
     #[cfg(feature = "kleidiai")]
-    gate_up_kleidiai: Option<PackedInt8Buf>,
+    gate_up_kleidiai: Option<(PackedInt8Buf, kernels::KleidiAiFormat)>,
     #[cfg(feature = "kleidiai")]
-    down_kleidiai: Option<PackedInt8Buf>,
+    down_kleidiai: Option<(PackedInt8Buf, kernels::KleidiAiFormat)>,
+    pub intermediate: usize,
 }
 
 unsafe impl Send for DecLayer {}
@@ -128,23 +129,31 @@ fn shared_qkv_enabled() -> bool {
 #[allow(clippy::too_many_arguments)]
 fn try_shared_qkv(q: &mut [f32], k: &mut [f32], v: &mut [f32], x: &[f32],
     wq: Option<&[i8]>, wk: Option<&[i8]>, wv: Option<&[i8]>,
-    seq_len: usize, dim: usize, q_dim: usize, kv_dim: usize, use_kleidiai: bool) -> bool {
+    seq_len: usize, dim: usize, q_dim: usize, kv_dim: usize,
+    kleidiai_format: Option<KleidiAiBackendFormat>) -> bool {
     #[cfg(feature = "kleidiai")]
-    if use_kleidiai && shared_qkv_enabled() {
-        kernels::linear_int8_kleidiai_shared(&mut [
-            (q, wq.expect("packed Q"), q_dim), (k, wk.expect("packed K"), kv_dim),
-            (v, wv.expect("packed V"), kv_dim)], x, seq_len, dim);
-        return true;
+    if let Some(format) = kleidiai_format {
+        if shared_qkv_enabled() {
+            kernels::linear_kleidiai_packed_shared(format, &mut [
+                (q, wq.expect("packed Q"), q_dim), (k, wk.expect("packed K"), kv_dim),
+                (v, wv.expect("packed V"), kv_dim)], x, seq_len, dim);
+            return true;
+        }
     }
-    let _ = (q, k, v, x, wq, wk, wv, seq_len, dim, q_dim, kv_dim, use_kleidiai);
+    let _ = (q, k, v, x, wq, wk, wv, seq_len, dim, q_dim, kv_dim, kleidiai_format);
     false
 }
+
+#[cfg(feature = "kleidiai")]
+type KleidiAiBackendFormat = kernels::KleidiAiFormat;
+#[cfg(not(feature = "kleidiai"))]
+type KleidiAiBackendFormat = ();
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DecoderBackend {
     RowMajorInt8,
     #[cfg(feature = "kleidiai")]
-    KleidiAiPacked,
+    KleidiAiPacked(kernels::KleidiAiFormat),
 }
 
 pub struct Decoder {
@@ -155,6 +164,8 @@ pub struct Decoder {
     pub tok_embeddings_int8_mins: *const f32,
     pub tok_embeddings_int8_mins_len: usize,
     pub tok_embeddings_int8_group_size: usize,
+    /// Optional pruned embedding vocabulary ID mapping (`row_idx -> original_token_id`)
+    pub tok_embeddings_active_ids: Option<Vec<i32>>,
     pub layers: Vec<DecLayer>,
     pub norm: Vec<f32>,
     /// Separate lm_head for forced aligner (None = tied weights with tok_embeddings)
@@ -162,6 +173,8 @@ pub struct Decoder {
     /// INT8 quantized lm_head weights for fast argmax
     pub lm_head_int8: Option<Int8Buf>,
     pub lm_head_int8_scales: Option<Vec<f32>>,
+    /// Optional pruned vocabulary ID mapping (`row_idx -> original_token_id`)
+    pub lm_head_active_ids: Option<Vec<i32>>,
     #[cfg_attr(not(feature = "kleidiai"), allow(dead_code))]
     backend: DecoderBackend,
 }
@@ -196,26 +209,42 @@ fn load_i8_mmap(ms: &MultiSafetensors, name: &str) -> Option<Int8Buf> {
 }
 
 #[cfg(feature = "kleidiai")]
-fn load_kleidiai_weight(
+fn load_kleidiai_weight_any(
     ms: &MultiSafetensors,
     name: &str,
     in_dim: usize,
     out_dim: usize,
-) -> Option<PackedInt8Buf> {
-    let packed_name = format!("{name}_kleidiai_i8mm_packed");
-    let (ptr, len) = ms.get_i8_ptr(&packed_name)?;
-    let expected = kernels::kleidiai_packed_rhs_size(in_dim, out_dim);
-    if len != expected {
-        eprintln!(
-            "decoder: invalid packed projection {packed_name}: got {len} bytes, expected {expected}"
-        );
-        return None;
+) -> Option<(PackedInt8Buf, kernels::KleidiAiFormat)> {
+    const FORMATS: [kernels::KleidiAiFormat; 7] = [
+        kernels::KleidiAiFormat::Int4Cx,
+        kernels::KleidiAiFormat::Int4C32Bl128Nr4,
+        kernels::KleidiAiFormat::Int4C32Bl64Nr4,
+        kernels::KleidiAiFormat::Int4C32Bl128,
+        kernels::KleidiAiFormat::Int4C32Bl64,
+        kernels::KleidiAiFormat::Int4C32Bl32,
+        kernels::KleidiAiFormat::Int8I8mm,
+    ];
+    for fmt in FORMATS {
+        let packed_name = format!("{name}{}", fmt.suffix());
+        if let Some((ptr, len)) = ms.get_i8_ptr(&packed_name) {
+            let expected = kernels::kleidiai_packed_rhs_size_for(fmt, in_dim, out_dim);
+            if len != expected {
+                eprintln!(
+                    "decoder: invalid packed projection {packed_name}: got {len} bytes, expected {expected}"
+                );
+                return None;
+            }
+            return Some((PackedInt8Buf::from_mmap(ptr, len), fmt));
+        }
     }
-    Some(PackedInt8Buf::from_mmap(ptr, len))
+    None
 }
 
 #[cfg(feature = "kleidiai")]
-fn packed_decoder_tensor_counts(ms: &MultiSafetensors, cfg: &QwenConfig) -> (usize, usize) {
+fn packed_decoder_any_counts(
+    ms: &MultiSafetensors,
+    cfg: &QwenConfig,
+) -> (usize, usize) {
     const SUFFIXES: [&str; 6] = [
         "self_attn.q_proj.weight",
         "self_attn.k_proj.weight",
@@ -224,16 +253,280 @@ fn packed_decoder_tensor_counts(ms: &MultiSafetensors, cfg: &QwenConfig) -> (usi
         "mlp.gate_up_fused.weight",
         "mlp.down_proj.weight",
     ];
+    const FORMATS: [kernels::KleidiAiFormat; 7] = [
+        kernels::KleidiAiFormat::Int4Cx,
+        kernels::KleidiAiFormat::Int4C32Bl128Nr4,
+        kernels::KleidiAiFormat::Int4C32Bl64Nr4,
+        kernels::KleidiAiFormat::Int4C32Bl128,
+        kernels::KleidiAiFormat::Int4C32Bl64,
+        kernels::KleidiAiFormat::Int4C32Bl32,
+        kernels::KleidiAiFormat::Int8I8mm,
+    ];
     let expected = cfg.dec_layers * SUFFIXES.len();
-    let found = (0..cfg.dec_layers)
-        .flat_map(|layer| {
-            SUFFIXES.into_iter().map(move |suffix| {
-                format!("thinker.model.layers.{layer}.{suffix}_kleidiai_i8mm_packed")
-            })
-        })
-        .filter(|name| ms.get_i8_ptr(name).is_some())
-        .count();
+    let mut found = 0;
+    for layer in 0..cfg.dec_layers {
+        for suffix in SUFFIXES {
+            if FORMATS.iter().any(|fmt| {
+                ms.get_i8_ptr(&format!("thinker.model.layers.{layer}.{suffix}{}", fmt.suffix()))
+                    .is_some()
+            }) {
+                found += 1;
+            }
+        }
+    }
     (found, expected)
+}
+
+fn ffn_stats_path() -> Option<&'static str> {
+    static PATH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| std::env::var("QWEN_DUMP_FFN_STATS").ok().filter(|s| !s.is_empty()))
+        .as_deref()
+}
+
+struct FfnStatsAccum {
+    n_layers: usize,
+    intermediate: usize,
+    tokens: u64,
+    sum_sq: Vec<f64>,
+}
+
+static FFN_STATS: std::sync::OnceLock<std::sync::Mutex<FfnStatsAccum>> = std::sync::OnceLock::new();
+
+fn record_ffn_stats(layer_idx: usize, n_layers: usize, intermediate: usize, vals: &[f32], seq_len: usize) {
+    if ffn_stats_path().is_none() {
+        return;
+    }
+    let mutex = FFN_STATS.get_or_init(|| {
+        std::sync::Mutex::new(FfnStatsAccum {
+            n_layers,
+            intermediate,
+            tokens: 0,
+            sum_sq: vec![0.0f64; n_layers * intermediate],
+        })
+    });
+    let mut guard = mutex.lock().unwrap();
+    if layer_idx == 0 {
+        guard.tokens += seq_len as u64;
+    }
+    let base = layer_idx * intermediate;
+    for t in 0..seq_len {
+        let row = &vals[t * intermediate..(t + 1) * intermediate];
+        for (dst, &v) in guard.sum_sq[base..base + intermediate].iter_mut().zip(row) {
+            let vf = v as f64;
+            *dst += vf * vf;
+        }
+    }
+}
+
+fn flush_ffn_stats() {
+    let Some(path) = ffn_stats_path() else {
+        return;
+    };
+    let Some(mutex) = FFN_STATS.get() else {
+        return;
+    };
+    let guard = mutex.lock().unwrap();
+    let mut out = Vec::with_capacity(24 + guard.sum_sq.len() * 8);
+    out.extend_from_slice(&(guard.n_layers as u64).to_le_bytes());
+    out.extend_from_slice(&(guard.intermediate as u64).to_le_bytes());
+    out.extend_from_slice(&guard.tokens.to_le_bytes());
+    for &v in &guard.sum_sq {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    let _ = std::fs::write(path, out);
+}
+
+fn ffn_cov_config() -> Option<&'static (String, usize, usize)> {
+    static CFG: std::sync::OnceLock<Option<(String, usize, usize)>> = std::sync::OnceLock::new();
+    CFG.get_or_init(|| {
+        let dir = std::env::var("QWEN_DUMP_FFN_COV_DIR").ok().filter(|s| !s.is_empty())?;
+        let range = std::env::var("QWEN_DUMP_FFN_COV_RANGE").ok().unwrap_or_else(|| "0..7".into());
+        let (a, b) = range.split_once("..")?;
+        Some((dir, a.trim().parse().ok()?, b.trim().parse().ok()?))
+    })
+    .as_ref()
+}
+
+struct FfnCovLayer {
+    gram: Vec<f32>,
+    buf: Vec<f32>,
+    buf_rows: usize,
+    total_rows: u64,
+}
+
+struct FfnCovAccum {
+    start: usize,
+    end: usize,
+    intermediate: usize,
+    layers: Vec<FfnCovLayer>,
+}
+
+static FFN_COV: std::sync::OnceLock<std::sync::Mutex<FfnCovAccum>> = std::sync::OnceLock::new();
+
+fn record_ffn_cov(layer_idx: usize, intermediate: usize, vals: &[f32], seq_len: usize) {
+    let Some((_, start, end)) = ffn_cov_config() else {
+        return;
+    };
+    if layer_idx < *start || layer_idx >= *end {
+        return;
+    }
+    let mutex = FFN_COV.get_or_init(|| {
+        let n = end - start;
+        let layers = (0..n)
+            .map(|_| FfnCovLayer {
+                gram: vec![0.0f32; intermediate * intermediate],
+                buf: Vec::with_capacity(256 * intermediate),
+                buf_rows: 0,
+                total_rows: 0,
+            })
+            .collect();
+        std::sync::Mutex::new(FfnCovAccum {
+            start: *start,
+            end: *end,
+            intermediate,
+            layers,
+        })
+    });
+    let mut guard = mutex.lock().unwrap();
+    let slot = &mut guard.layers[layer_idx - *start];
+    slot.buf.extend_from_slice(&vals[..seq_len * intermediate]);
+    slot.buf_rows += seq_len;
+    slot.total_rows += seq_len as u64;
+    if slot.buf_rows >= 256 {
+        kernels::accumulate_gram_f32(&mut slot.gram, &slot.buf, slot.buf_rows, intermediate);
+        slot.buf.clear();
+        slot.buf_rows = 0;
+    }
+}
+
+fn flush_ffn_cov() {
+    let Some((dir, _, _)) = ffn_cov_config() else {
+        return;
+    };
+    let Some(mutex) = FFN_COV.get() else {
+        return;
+    };
+    let mut guard = mutex.lock().unwrap();
+    let inter = guard.intermediate;
+    let start = guard.start;
+    let _ = std::fs::create_dir_all(dir);
+    for (offset, slot) in guard.layers.iter_mut().enumerate() {
+        if slot.buf_rows > 0 {
+            kernels::accumulate_gram_f32(&mut slot.gram, &slot.buf, slot.buf_rows, inter);
+            slot.buf.clear();
+            slot.buf_rows = 0;
+        }
+        let layer_idx = start + offset;
+        let path = format!("{dir}/layer_{layer_idx:02}.cov");
+        let mut out = Vec::with_capacity(16 + slot.gram.len() * 4);
+        out.extend_from_slice(&(inter as u64).to_le_bytes());
+        out.extend_from_slice(&slot.total_rows.to_le_bytes());
+        let bytes = unsafe {
+            std::slice::from_raw_parts(slot.gram.as_ptr() as *const u8, slot.gram.len() * 4)
+        };
+        out.extend_from_slice(bytes);
+        let _ = std::fs::write(&path, out);
+    }
+}
+
+fn dec_hess_dir() -> Option<&'static str> {
+    static DIR: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| std::env::var("QWEN_DUMP_DEC_HESS_DIR").ok().filter(|s| !s.is_empty()))
+        .as_deref()
+}
+
+struct DecHessAccum {
+    n_layers: usize,
+    dim: usize,
+    // 3 slots per layer: 0=qkv_in, 1=o_in, 2=mlp_in
+    slots: Vec<FfnCovLayer>,
+}
+
+static DEC_HESS: std::sync::OnceLock<std::sync::Mutex<DecHessAccum>> = std::sync::OnceLock::new();
+
+fn record_dec_hess(layer_idx: usize, slot_kind: usize, n_layers: usize, dim: usize, vals: &[f32], seq_len: usize) {
+    if dec_hess_dir().is_none() {
+        return;
+    }
+    let mutex = DEC_HESS.get_or_init(|| {
+        let slots = (0..n_layers * 3)
+            .map(|_| FfnCovLayer {
+                gram: vec![0.0f32; dim * dim],
+                buf: Vec::with_capacity(256 * dim),
+                buf_rows: 0,
+                total_rows: 0,
+            })
+            .collect();
+        std::sync::Mutex::new(DecHessAccum { n_layers, dim, slots })
+    });
+    let mut guard = mutex.lock().unwrap();
+    let slot = &mut guard.slots[layer_idx * 3 + slot_kind];
+    slot.buf.extend_from_slice(&vals[..seq_len * dim]);
+    slot.buf_rows += seq_len;
+    slot.total_rows += seq_len as u64;
+    if slot.buf_rows >= 256 {
+        kernels::accumulate_gram_f32(&mut slot.gram, &slot.buf, slot.buf_rows, dim);
+        slot.buf.clear();
+        slot.buf_rows = 0;
+    }
+}
+
+fn flush_dec_hess() {
+    let Some(dir) = dec_hess_dir() else {
+        return;
+    };
+    let Some(mutex) = DEC_HESS.get() else {
+        return;
+    };
+    let mut guard = mutex.lock().unwrap();
+    let dim = guard.dim;
+    let n_layers = guard.n_layers;
+    let _ = std::fs::create_dir_all(dir);
+    let names = ["qkv", "o", "mlp"];
+    for l in 0..n_layers {
+        for k in 0..3 {
+            let slot = &mut guard.slots[l * 3 + k];
+            if slot.buf_rows > 0 {
+                kernels::accumulate_gram_f32(&mut slot.gram, &slot.buf, slot.buf_rows, dim);
+                slot.buf.clear();
+                slot.buf_rows = 0;
+            }
+            let path = format!("{dir}/layer_{l:02}_{}.cov", names[k]);
+            let mut out = Vec::with_capacity(16 + slot.gram.len() * 4);
+            out.extend_from_slice(&(dim as u64).to_le_bytes());
+            out.extend_from_slice(&slot.total_rows.to_le_bytes());
+            let bytes = unsafe {
+                std::slice::from_raw_parts(slot.gram.as_ptr() as *const u8, slot.gram.len() * 4)
+            };
+            out.extend_from_slice(bytes);
+            let _ = std::fs::write(&path, out);
+        }
+    }
+}
+
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        flush_ffn_stats();
+        flush_ffn_cov();
+        flush_dec_hess();
+    }
+}
+
+fn skip_dec_layer_mask() -> u64 {
+    static MASK: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MASK.get_or_init(|| {
+        let mut m = 0u64;
+        if let Ok(val) = std::env::var("QWEN_SKIP_DEC_LAYERS") {
+            for part in val.split(',') {
+                if let Ok(idx) = part.trim().parse::<u32>() {
+                    if idx < 64 {
+                        m |= 1u64 << idx;
+                    }
+                }
+            }
+        }
+        m
+    })
 }
 
 fn dequantize_int8_to_f32_scratch<'a>(
@@ -267,11 +560,12 @@ fn linear_nobias_int8_f32_scratch(
     out_dim: usize,
     scratch: &mut [f32],
     tile_rows: usize,
-    use_kleidiai: bool,
+    kleidiai_format: Option<KleidiAiBackendFormat>,
 ) {
     #[cfg(feature = "kleidiai")]
-    if use_kleidiai {
-        kernels::linear_nobias_int8_kleidiai(
+    if let Some(format) = kleidiai_format {
+        kernels::linear_nobias_kleidiai_packed(
+            format,
             y,
             x,
             packed.expect("validated KleidiAI projection missing"),
@@ -282,7 +576,7 @@ fn linear_nobias_int8_f32_scratch(
         return;
     }
     #[cfg(not(feature = "kleidiai"))]
-    let _ = (packed, use_kleidiai);
+    let _ = (packed, kleidiai_format);
 
     let tile_rows = tile_rows.max(1).min(out_dim);
     for out_start in (0..out_dim).step_by(tile_rows) {
@@ -303,15 +597,22 @@ fn linear_nobias_int8_f32_scratch(
 }
 
 impl Decoder {
-    fn uses_kleidiai(&self) -> bool {
+    fn kleidiai_format(&self) -> Option<KleidiAiBackendFormat> {
         #[cfg(feature = "kleidiai")]
         {
-            self.backend == DecoderBackend::KleidiAiPacked
+            match self.backend {
+                DecoderBackend::KleidiAiPacked(fmt) => Some(fmt),
+                DecoderBackend::RowMajorInt8 => None,
+            }
         }
         #[cfg(not(feature = "kleidiai"))]
         {
-            false
+            None
         }
+    }
+
+    fn uses_kleidiai(&self) -> bool {
+        self.kleidiai_format().is_some()
     }
 
     /// F32 conversion scratch required by the active decoder representation.
@@ -355,8 +656,21 @@ impl Decoder {
         use crate::safetensors::Dtype;
 
         let tok_embeddings_bf16_opt = ms.get_bf16_direct("thinker.model.embed_tokens.weight");
+        let tok_embeddings_active_ids = ms
+            .get_i8_ptr("thinker.model.embed_tokens.active_token_ids")
+            .map(|(ptr, len)| {
+                assert_eq!(len % 4, 0, "embed_tokens active_token_ids must be 4-byte aligned");
+                let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
+                bytes
+                    .chunks_exact(4)
+                    .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect::<Vec<i32>>()
+            });
+        let tok_embed_rows = tok_embeddings_active_ids
+            .as_ref()
+            .map_or(cfg.vocab_size, Vec::len);
         let tok_embeddings_int8_raw = ms.get_i8_ptr("thinker.model.embed_tokens.weight");
-        let expected_embedding_len = cfg.vocab_size.checked_mul(cfg.dec_hidden)?;
+        let expected_embedding_len = tok_embed_rows.checked_mul(cfg.dec_hidden)?;
         if let Some((_, len)) = tok_embeddings_int8_raw {
             if len != expected_embedding_len {
                 eprintln!(
@@ -376,9 +690,9 @@ impl Decoder {
             .unwrap_or((std::ptr::null(), 0));
         let tok_embeddings_int8_group_size = if tok_embeddings_int8.is_some()
             && tok_embeddings_int8_scales_len > 0
-            && tok_embeddings_int8_scales_len % cfg.vocab_size == 0
+            && tok_embeddings_int8_scales_len % tok_embed_rows == 0
         {
-            let groups_per_row = tok_embeddings_int8_scales_len / cfg.vocab_size;
+            let groups_per_row = tok_embeddings_int8_scales_len / tok_embed_rows;
             if cfg.dec_hidden.is_multiple_of(groups_per_row) {
                 cfg.dec_hidden / groups_per_row
             } else {
@@ -413,22 +727,23 @@ impl Decoder {
 
         #[cfg(feature = "kleidiai")]
         let decoder_backend = {
-            let (packed_found, packed_expected) = packed_decoder_tensor_counts(ms, cfg);
+            let (packed_found, packed_expected) = packed_decoder_any_counts(ms, cfg);
             if packed_found != 0 && packed_found != packed_expected {
                 eprintln!(
                     "decoder: incomplete KleidiAI packed decoder: found {packed_found} of {packed_expected} projections"
                 );
                 return None;
             }
+            let has_packed = packed_found == packed_expected;
             #[cfg(target_arch = "aarch64")]
-            if packed_found == packed_expected && !std::arch::is_aarch64_feature_detected!("i8mm") {
+            if has_packed && !std::arch::is_aarch64_feature_detected!("i8mm") {
                 eprintln!(
                     "decoder: KleidiAI I8MM-packed model requires an Arm CPU with I8MM support"
                 );
                 return None;
             }
-            if cfg!(target_arch = "aarch64") && packed_found == packed_expected {
-                DecoderBackend::KleidiAiPacked
+            if cfg!(target_arch = "aarch64") && has_packed {
+                DecoderBackend::KleidiAiPacked(kernels::KleidiAiFormat::Int8I8mm)
             } else {
                 DecoderBackend::RowMajorInt8
             }
@@ -436,7 +751,7 @@ impl Decoder {
         #[cfg(not(feature = "kleidiai"))]
         let decoder_backend = DecoderBackend::RowMajorInt8;
         #[cfg(feature = "kleidiai")]
-        let use_packed_weights = decoder_backend == DecoderBackend::KleidiAiPacked;
+        let use_packed_weights = matches!(decoder_backend, DecoderBackend::KleidiAiPacked(_));
         #[cfg(not(feature = "kleidiai"))]
         let use_packed_weights = false;
 
@@ -450,6 +765,16 @@ impl Decoder {
             }
         }
 
+        let layer_intermediates: Option<Vec<usize>> =
+            ms.get_i8_ptr("thinker.model.dec_layer_intermediates").map(|(ptr, len)| {
+                assert_eq!(len, cfg.dec_layers * 4, "dec_layer_intermediates length mismatch");
+                let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
+                bytes
+                    .chunks_exact(4)
+                    .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as usize)
+                    .collect()
+            });
+
         let mut layers = Vec::new();
         for i in 0..cfg.dec_layers {
             let lp = format!("thinker.model.layers.{}", i);
@@ -457,7 +782,9 @@ impl Decoder {
             let q_dim = cfg.dec_heads * cfg.dec_head_dim;
             let kv_dim = cfg.dec_kv_heads * cfg.dec_head_dim;
             let hidden = cfg.dec_hidden;
-            let inter = cfg.dec_intermediate;
+            let inter = layer_intermediates
+                .as_ref()
+                .map_or(cfg.dec_intermediate, |v| v[i]);
 
             let q_norm = load_f32(ms, &format!("{}.self_attn.q_norm.weight", lp))?;
             let k_norm = load_f32(ms, &format!("{}.self_attn.k_norm.weight", lp))?;
@@ -521,39 +848,39 @@ impl Decoder {
                     wo_kleidiai,
                     gate_up_kleidiai,
                     down_kleidiai,
-                ) = if decoder_backend == DecoderBackend::KleidiAiPacked {
+                ) = if matches!(decoder_backend, DecoderBackend::KleidiAiPacked(_)) {
                     (
-                        Some(load_kleidiai_weight(
+                        Some(load_kleidiai_weight_any(
                             ms,
                             &format!("{}.self_attn.q_proj.weight", lp),
                             hidden,
                             q_dim,
                         )?),
-                        Some(load_kleidiai_weight(
+                        Some(load_kleidiai_weight_any(
                             ms,
                             &format!("{}.self_attn.k_proj.weight", lp),
                             hidden,
                             kv_dim,
                         )?),
-                        Some(load_kleidiai_weight(
+                        Some(load_kleidiai_weight_any(
                             ms,
                             &format!("{}.self_attn.v_proj.weight", lp),
                             hidden,
                             kv_dim,
                         )?),
-                        Some(load_kleidiai_weight(
+                        Some(load_kleidiai_weight_any(
                             ms,
                             &format!("{}.self_attn.o_proj.weight", lp),
                             q_dim,
                             hidden,
                         )?),
-                        Some(load_kleidiai_weight(
+                        Some(load_kleidiai_weight_any(
                             ms,
                             &format!("{}.mlp.gate_up_fused.weight", lp),
                             hidden,
                             2 * inter,
                         )?),
-                        Some(load_kleidiai_weight(
+                        Some(load_kleidiai_weight_any(
                             ms,
                             &format!("{}.mlp.down_proj.weight", lp),
                             inter,
@@ -601,6 +928,7 @@ impl Decoder {
                     gate_up_kleidiai,
                     #[cfg(feature = "kleidiai")]
                     down_kleidiai,
+                    intermediate: inter,
                 });
             } else {
                 // BF16 model path (original): load BF16 then quantize on device.
@@ -711,6 +1039,7 @@ impl Decoder {
                     gate_up_kleidiai: None,
                     #[cfg(feature = "kleidiai")]
                     down_kleidiai: None,
+                    intermediate: inter,
                 });
             }
         }
@@ -728,8 +1057,17 @@ impl Decoder {
 
         let lm_out_dim = cfg.lm_head_dim();
         let lm_in_dim = cfg.dec_hidden;
+        let lm_head_active_ids = ms.get_i8_ptr("thinker.lm_head.active_token_ids").map(|(ptr, len)| {
+            assert_eq!(len % 4, 0, "lm_head.active_token_ids byte length must be multiple of 4");
+            let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
+            bytes
+                .chunks_exact(4)
+                .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect::<Vec<i32>>()
+        });
+        let expected_lm_rows = lm_head_active_ids.as_ref().map_or(lm_out_dim, Vec::len);
         let (lm_head_int8, lm_head_int8_scales) = match ms.get_i8_ptr("thinker.lm_head.weight") {
-            Some((ptr, len)) if len == lm_out_dim * lm_in_dim => (
+            Some((ptr, len)) if len == expected_lm_rows * lm_in_dim => (
                 Some(Int8Buf::from_mmap(ptr, len)),
                 Some(load_f32(ms, "thinker.lm_head.weight_int8_scale")?),
             ),
@@ -751,11 +1089,13 @@ impl Decoder {
             tok_embeddings_int8_mins,
             tok_embeddings_int8_mins_len,
             tok_embeddings_int8_group_size,
+            tok_embeddings_active_ids,
             layers,
             norm,
             lm_head_bf16,
             lm_head_int8,
             lm_head_int8_scales,
+            lm_head_active_ids,
             backend: decoder_backend,
         })
     }
@@ -1106,13 +1446,11 @@ pub fn decoder_prefill(
     let n_heads = cfg.dec_heads;
     let n_kv_heads = cfg.dec_kv_heads;
     let head_dim = cfg.dec_head_dim;
-    let intermediate = cfg.dec_intermediate;
     let eps = cfg.dec_rms_norm_eps;
     let theta = cfg.dec_rope_theta;
     let q_dim = n_heads * head_dim;
     let kv_dim = n_kv_heads * head_dim;
     const INT8_PREFILL_TILE_ROWS: usize = 256;
-    let use_kleidiai = decoder.uses_kleidiai();
 
     // Ensure KV cache
     let needed = kv_cache.len + seq_len;
@@ -1132,19 +1470,34 @@ pub fn decoder_prefill(
 
     let scale = 1.0 / (head_dim as f32).sqrt();
 
+    let skip_mask = skip_dec_layer_mask();
     for (layer_idx, layer) in decoder.layers.iter().enumerate() {
+        if (skip_mask & (1u64 << layer_idx)) != 0 {
+            continue;
+        }
+        let intermediate = layer.intermediate;
         #[cfg(feature = "kleidiai")]
         let (wq_packed, wk_packed, wv_packed, wo_packed, gate_up_packed, down_packed) = (
-            layer.wq_kleidiai.as_deref(),
-            layer.wk_kleidiai.as_deref(),
-            layer.wv_kleidiai.as_deref(),
-            layer.wo_kleidiai.as_deref(),
-            layer.gate_up_kleidiai.as_deref(),
-            layer.down_kleidiai.as_deref(),
+            layer.wq_kleidiai.as_ref().map(|(b, f)| (&**b, *f)),
+            layer.wk_kleidiai.as_ref().map(|(b, f)| (&**b, *f)),
+            layer.wv_kleidiai.as_ref().map(|(b, f)| (&**b, *f)),
+            layer.wo_kleidiai.as_ref().map(|(b, f)| (&**b, *f)),
+            layer.gate_up_kleidiai.as_ref().map(|(b, f)| (&**b, *f)),
+            layer.down_kleidiai.as_ref().map(|(b, f)| (&**b, *f)),
         );
         #[cfg(not(feature = "kleidiai"))]
-        let (wq_packed, wk_packed, wv_packed, wo_packed, gate_up_packed, down_packed) =
-            (None::<&[i8]>, None, None, None, None, None);
+        let (wq_packed, wk_packed, wv_packed, wo_packed, gate_up_packed, down_packed) = (
+            None::<(&[i8], KleidiAiBackendFormat)>,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let qkv_shared_fmt = match (wq_packed, wk_packed, wv_packed) {
+            (Some((_, fq)), Some((_, fk)), Some((_, fv))) if fq == fk && fk == fv => Some(fq),
+            _ => None,
+        };
         let x_norm = &mut bufs.pref_x_norm[..seq_len * dim];
         kernels::rms_norm(
             x_norm,
@@ -1154,13 +1507,14 @@ pub fn decoder_prefill(
             dim,
             eps,
         );
+        record_dec_hess(layer_idx, 0, decoder.layers.len(), dim, x_norm, seq_len);
 
         let q = &mut bufs.pref_q[..seq_len * q_dim];
         let k = &mut bufs.pref_k[..seq_len * kv_dim];
         let v = &mut bufs.pref_v[..seq_len * kv_dim];
 
-        if try_shared_qkv(q, k, v, x_norm, wq_packed, wk_packed, wv_packed,
-            seq_len, dim, q_dim, kv_dim, use_kleidiai) {
+        if try_shared_qkv(q, k, v, x_norm, wq_packed.map(|(b, _)| b), wk_packed.map(|(b, _)| b), wv_packed.map(|(b, _)| b),
+            seq_len, dim, q_dim, kv_dim, qkv_shared_fmt) {
         } else if !layer.wq_weight_bf16.is_null() {
             unsafe {
                 kernels::linear_nobias_bf16_scratch(
@@ -1197,39 +1551,39 @@ pub fn decoder_prefill(
                 x_norm,
                 &layer.wq_int8,
                 &layer.wq_int8_scales,
-                wq_packed,
+                wq_packed.map(|(b, _)| b),
                 seq_len,
                 dim,
                 q_dim,
                 &mut bufs.bf16_scratch,
                 INT8_PREFILL_TILE_ROWS,
-                use_kleidiai,
+                wq_packed.map(|(_, f)| f),
             );
             linear_nobias_int8_f32_scratch(
                 k,
                 x_norm,
                 &layer.wk_int8,
                 &layer.wk_int8_scales,
-                wk_packed,
+                wk_packed.map(|(b, _)| b),
                 seq_len,
                 dim,
                 kv_dim,
                 &mut bufs.bf16_scratch,
                 INT8_PREFILL_TILE_ROWS,
-                use_kleidiai,
+                wk_packed.map(|(_, f)| f),
             );
             linear_nobias_int8_f32_scratch(
                 v,
                 x_norm,
                 &layer.wv_int8,
                 &layer.wv_int8_scales,
-                wv_packed,
+                wv_packed.map(|(b, _)| b),
                 seq_len,
                 dim,
                 kv_dim,
                 &mut bufs.bf16_scratch,
                 INT8_PREFILL_TILE_ROWS,
-                use_kleidiai,
+                wv_packed.map(|(_, f)| f),
             );
         }
 
@@ -1273,6 +1627,9 @@ pub fn decoder_prefill(
             scale,
             start_pos,
         );
+        if q_dim == dim {
+            record_dec_hess(layer_idx, 1, decoder.layers.len(), dim, attn_out, seq_len);
+        }
 
         let proj_out = &mut bufs.pref_proj_out[..seq_len * dim];
         if !layer.wo_weight_bf16.is_null() {
@@ -1293,13 +1650,13 @@ pub fn decoder_prefill(
                 attn_out,
                 &layer.wo_int8,
                 &layer.wo_int8_scales,
-                wo_packed,
+                wo_packed.map(|(b, _)| b),
                 seq_len,
                 q_dim,
                 dim,
                 &mut bufs.bf16_scratch,
                 INT8_PREFILL_TILE_ROWS,
-                use_kleidiai,
+                wo_packed.map(|(_, f)| f),
             );
         }
         kernels::add_inplace(&mut bufs.pref_x[..seq_len * dim], proj_out, seq_len * dim);
@@ -1314,6 +1671,7 @@ pub fn decoder_prefill(
             dim,
             eps,
         );
+        record_dec_hess(layer_idx, 2, decoder.layers.len(), dim, x_norm2, seq_len);
 
         let gate_up = &mut bufs.pref_gate_up[..seq_len * 2 * intermediate];
         if !layer.gate_up_fused_bf16.is_empty() {
@@ -1368,18 +1726,20 @@ pub fn decoder_prefill(
                 x_norm2,
                 &layer.gate_up_int8,
                 &layer.gate_up_int8_scales,
-                gate_up_packed,
+                gate_up_packed.map(|(b, _)| b),
                 seq_len,
                 dim,
                 2 * intermediate,
                 &mut bufs.bf16_scratch,
                 INT8_PREFILL_TILE_ROWS,
-                use_kleidiai,
+                gate_up_packed.map(|(_, f)| f),
             );
         }
 
         let gate = &mut bufs.pref_gate[..seq_len * intermediate];
         kernels::swiglu_multiply(gate, gate_up, seq_len, intermediate);
+        record_ffn_stats(layer_idx, decoder.layers.len(), intermediate, gate, seq_len);
+        record_ffn_cov(layer_idx, intermediate, gate, seq_len);
 
         let ffn_out = &mut bufs.pref_ffn_out[..seq_len * dim];
         if !layer.down_weight_bf16.is_null() {
@@ -1400,13 +1760,13 @@ pub fn decoder_prefill(
                 gate,
                 &layer.down_int8,
                 &layer.down_int8_scales,
-                down_packed,
+                down_packed.map(|(b, _)| b),
                 seq_len,
                 intermediate,
                 dim,
                 &mut bufs.bf16_scratch,
                 INT8_PREFILL_TILE_ROWS,
-                use_kleidiai,
+                down_packed.map(|(_, f)| f),
             );
         }
         kernels::add_inplace(&mut bufs.pref_x[..seq_len * dim], ffn_out, seq_len * dim);
@@ -1428,7 +1788,6 @@ pub fn decoder_forward(
     let n_heads = cfg.dec_heads;
     let n_kv_heads = cfg.dec_kv_heads;
     let head_dim = cfg.dec_head_dim;
-    let intermediate = cfg.dec_intermediate;
     let eps = cfg.dec_rms_norm_eps;
     let theta = cfg.dec_rope_theta;
     let q_dim = n_heads * head_dim;
@@ -1449,9 +1808,14 @@ pub fn decoder_forward(
     let scale = 1.0 / (head_dim as f32).sqrt();
 
     #[cfg(feature = "kleidiai")]
-    let use_kleidiai_decode = decoder.uses_kleidiai();
+    let kleidiai_decode_fmt = decoder.kleidiai_format();
 
+    let skip_mask = skip_dec_layer_mask();
     for (layer_idx, layer) in decoder.layers.iter().enumerate() {
+        if (skip_mask & (1u64 << layer_idx)) != 0 {
+            continue;
+        }
+        let intermediate = layer.intermediate;
         kernels::rms_norm(
             &mut bufs.x_norm[..dim],
             &bufs.x[..dim],
@@ -1460,42 +1824,41 @@ pub fn decoder_forward(
             dim,
             eps,
         );
+        record_dec_hess(layer_idx, 0, decoder.layers.len(), dim, &bufs.x_norm[..dim], 1);
 
         // INT8 fused QKV projection (aarch64 only, BF16 fallback on x86_64)
         #[cfg(all(target_arch = "aarch64", feature = "kleidiai"))]
-        if use_kleidiai_decode {
+        if kleidiai_decode_fmt.is_some() {
+            let (wq_b, wq_f) = layer.wq_kleidiai.as_ref().expect("validated KleidiAI Q projection missing");
+            let (wk_b, wk_f) = layer.wk_kleidiai.as_ref().expect("validated KleidiAI K projection missing");
+            let (wv_b, wv_f) = layer.wv_kleidiai.as_ref().expect("validated KleidiAI V projection missing");
+            let shared_fmt = (*wq_f == *wk_f && *wk_f == *wv_f).then_some(*wq_f);
             if !try_shared_qkv(&mut bufs.q[..q_dim], &mut bufs.k[..kv_dim], &mut bufs.v[..kv_dim],
-                &bufs.x_norm[..dim], layer.wq_kleidiai.as_deref(), layer.wk_kleidiai.as_deref(),
-                layer.wv_kleidiai.as_deref(), 1, dim, q_dim, kv_dim, true) {
-            kernels::linear_nobias_int8_kleidiai(
+                &bufs.x_norm[..dim], Some(&**wq_b), Some(&**wk_b),
+                Some(&**wv_b), 1, dim, q_dim, kv_dim, shared_fmt) {
+            kernels::linear_nobias_kleidiai_packed(
+                *wq_f,
                 &mut bufs.q[..q_dim],
                 &bufs.x_norm[..dim],
-                layer
-                    .wq_kleidiai
-                    .as_deref()
-                    .expect("validated KleidiAI Q projection missing"),
+                wq_b,
                 1,
                 dim,
                 q_dim,
             );
-            kernels::linear_nobias_int8_kleidiai(
+            kernels::linear_nobias_kleidiai_packed(
+                *wk_f,
                 &mut bufs.k[..kv_dim],
                 &bufs.x_norm[..dim],
-                layer
-                    .wk_kleidiai
-                    .as_deref()
-                    .expect("validated KleidiAI K projection missing"),
+                wk_b,
                 1,
                 dim,
                 kv_dim,
             );
-            kernels::linear_nobias_int8_kleidiai(
+            kernels::linear_nobias_kleidiai_packed(
+                *wv_f,
                 &mut bufs.v[..kv_dim],
                 &bufs.x_norm[..dim],
-                layer
-                    .wv_kleidiai
-                    .as_deref()
-                    .expect("validated KleidiAI V projection missing"),
+                wv_b,
                 1,
                 dim,
                 kv_dim,
@@ -1618,17 +1981,22 @@ pub fn decoder_forward(
             scale,
             pos,
         );
+        if q_dim == dim {
+            record_dec_hess(layer_idx, 1, decoder.layers.len(), dim, &bufs.attn_out[..q_dim], 1);
+        }
 
         // O-projection with fused residual add: x += attn_out @ wo (INT8 on aarch64, BF16 on x86_64)
         #[cfg(all(target_arch = "aarch64", feature = "kleidiai"))]
-        if use_kleidiai_decode {
-            kernels::linear_nobias_int8_kleidiai(
+        if kleidiai_decode_fmt.is_some() {
+            let (wo_b, wo_f) = layer
+                .wo_kleidiai
+                .as_ref()
+                .expect("validated KleidiAI O projection missing");
+            kernels::linear_nobias_kleidiai_packed(
+                *wo_f,
                 &mut bufs.proj_out[..dim],
                 &bufs.attn_out[..q_dim],
-                layer
-                    .wo_kleidiai
-                    .as_deref()
-                    .expect("validated KleidiAI O projection missing"),
+                wo_b,
                 1,
                 q_dim,
                 dim,
@@ -1670,17 +2038,20 @@ pub fn decoder_forward(
             dim,
             eps,
         );
+        record_dec_hess(layer_idx, 2, decoder.layers.len(), dim, &bufs.x_norm[..dim], 1);
 
         // gate_up + SwiGLU (INT8 on aarch64, BF16 on x86_64)
         #[cfg(all(target_arch = "aarch64", feature = "kleidiai"))]
-        if use_kleidiai_decode {
-            kernels::linear_nobias_int8_kleidiai(
+        if kleidiai_decode_fmt.is_some() {
+            let (gu_b, gu_f) = layer
+                .gate_up_kleidiai
+                .as_ref()
+                .expect("validated KleidiAI gate/up projection missing");
+            kernels::linear_nobias_kleidiai_packed(
+                *gu_f,
                 &mut bufs.gate_buf[..2 * intermediate],
                 &bufs.x_norm[..dim],
-                layer
-                    .gate_up_kleidiai
-                    .as_deref()
-                    .expect("validated KleidiAI gate/up projection missing"),
+                gu_b,
                 1,
                 dim,
                 2 * intermediate,
@@ -1691,6 +2062,8 @@ pub fn decoder_forward(
                 1,
                 intermediate,
             );
+            record_ffn_stats(layer_idx, decoder.layers.len(), intermediate, &bufs.ffn_out[..intermediate], 1);
+            record_ffn_cov(layer_idx, intermediate, &bufs.ffn_out[..intermediate], 1);
         } else {
             kernels::linear_nobias_int8_swiglu(
                 &mut bufs.ffn_out[..intermediate],
@@ -1723,14 +2096,16 @@ pub fn decoder_forward(
 
         // down-projection with fused residual add: x += ffn_out @ down (INT8 on aarch64, BF16 on x86_64)
         #[cfg(all(target_arch = "aarch64", feature = "kleidiai"))]
-        if use_kleidiai_decode {
-            kernels::linear_nobias_int8_kleidiai(
+        if kleidiai_decode_fmt.is_some() {
+            let (dn_b, dn_f) = layer
+                .down_kleidiai
+                .as_ref()
+                .expect("validated KleidiAI down projection missing");
+            kernels::linear_nobias_kleidiai_packed(
+                *dn_f,
                 &mut bufs.proj_out[..dim],
                 &bufs.ffn_out[..intermediate],
-                layer
-                    .down_kleidiai
-                    .as_deref()
-                    .expect("validated KleidiAI down projection missing"),
+                dn_b,
                 1,
                 intermediate,
                 dim,
@@ -1784,14 +2159,22 @@ pub fn decoder_forward(
     if let (Some(ref int8_data), Some(ref scales)) =
         (&decoder.lm_head_int8, &decoder.lm_head_int8_scales)
     {
-        let best = kernels::argmax_matvec_int8(&bufs.x[..dim], int8_data, scales, dim, lm_out_dim);
+        let active_rows = decoder
+            .lm_head_active_ids
+            .as_ref()
+            .map_or(lm_out_dim, Vec::len);
+        let best_row = kernels::argmax_matvec_int8(&bufs.x[..dim], int8_data, scales, dim, active_rows);
+        let best = decoder
+            .lm_head_active_ids
+            .as_ref()
+            .map_or(best_row as i32, |ids| ids[best_row]);
         if std::env::var_os("QWEN_LOGIT_TRACE").is_some() {
-            let mut rows = vec![best];
+            let mut rows = vec![best_row];
             if let Ok(ids) = std::env::var("QWEN_LOGIT_IDS") {
                 rows.extend(
                     ids.split(',')
                         .filter_map(|id| id.trim().parse::<usize>().ok())
-                        .filter(|&id| id < lm_out_dim),
+                        .filter(|&id| id < active_rows),
                 );
                 rows.sort_unstable();
                 rows.dedup();
@@ -1805,7 +2188,7 @@ pub fn decoder_forward(
                 rows.iter().copied().zip(logits).collect::<Vec<_>>()
             );
         }
-        return best as i32;
+        return best;
     }
 
     let lm_weight = decoder.lm_head_bf16.unwrap_or(decoder.tok_embeddings_bf16);
@@ -1925,9 +2308,19 @@ pub unsafe fn tok_embed_to_f32(decoder: &Decoder, dst: &mut [f32], token_id: i32
         );
         kernels::bf16_to_f32_buf(dst, src);
     } else if let Some(ref int8_buf) = decoder.tok_embeddings_int8 {
+        let token = if let Some(ref active) = decoder.tok_embeddings_active_ids {
+            match active.binary_search(&token_id) {
+                Ok(idx) => idx,
+                Err(_) => {
+                    dst[..dim].fill(0.0);
+                    return;
+                }
+            }
+        } else {
+            token_id as usize
+        };
         let group_size = decoder.tok_embeddings_int8_group_size;
         let groups_per_row = dim / group_size;
-        let token = token_id as usize;
         let src = std::slice::from_raw_parts(int8_buf.as_ptr().add(token * dim), dim);
         let scale_base = token * groups_per_row;
         debug_assert!(scale_base + groups_per_row <= decoder.tok_embeddings_int8_scales_len);
@@ -1956,8 +2349,19 @@ pub unsafe fn tok_embed_to_f32(decoder: &Decoder, dst: &mut [f32], token_id: i32
     } else if let (Some(ref int8_buf), Some(ref scales)) =
         (&decoder.lm_head_int8, &decoder.lm_head_int8_scales)
     {
-        let src = std::slice::from_raw_parts(int8_buf.as_ptr().add(token_id as usize * dim), dim);
-        let scale = scales[token_id as usize];
+        let token = if let Some(ref active) = decoder.lm_head_active_ids {
+            match active.binary_search(&token_id) {
+                Ok(idx) => idx,
+                Err(_) => {
+                    dst[..dim].fill(0.0);
+                    return;
+                }
+            }
+        } else {
+            token_id as usize
+        };
+        let src = std::slice::from_raw_parts(int8_buf.as_ptr().add(token * dim), dim);
+        let scale = scales[token];
         for i in 0..dim {
             dst[i] = (src[i] as f32) * scale;
         }

@@ -101,6 +101,14 @@ impl QwenConfig {
 /// Tensor shape info passed from safetensors for model detection.
 pub struct DetectInfo<'a> {
     pub has_enc_layer_18: bool,
+    /// Optional explicit encoder layer count detected from safetensors
+    pub enc_layers_detected: Option<usize>,
+    /// Optional explicit decoder layer count detected from safetensors
+    pub dec_layers_detected: Option<usize>,
+    /// Optional encoder d_model detected from proj1.bias shape
+    pub enc_d_model_detected: Option<usize>,
+    /// Optional explicit decoder FFN intermediate width (for pruned-width packed models)
+    pub dec_intermediate_detected: Option<usize>,
     /// Shape of thinker.lm_head.weight (if present)
     pub lm_head_shape: Option<&'a [i64]>,
     /// Shape of thinker.model.embed_tokens.weight
@@ -111,7 +119,7 @@ pub struct DetectInfo<'a> {
 
 impl QwenConfig {
     /// Detect model variant from safetensors tensor shapes.
-    /// Handles ASR 0.6B, ASR 1.7B, and ForcedAligner 0.6B (which has 1.7B encoder + 0.6B decoder).
+    /// Handles ASR 0.6B, ASR 1.7B, pruned-depth models, and ForcedAligner 0.6B.
     pub fn detect(info: &DetectInfo) -> Self {
         let mut cfg = Self::default();
 
@@ -127,33 +135,41 @@ impl QwenConfig {
             })
             .unwrap_or(if info.has_enc_layer_18 { 2048 } else { 1024 });
 
-        // Determine decoder intermediate from gate_proj shape [intermediate, hidden]
+        // Determine decoder intermediate from explicit metadata or gate_proj shape [intermediate, hidden]
         let dec_intermediate = info
-            .gate_proj_shape
-            .and_then(|s| {
-                if s.len() == 2 {
-                    Some(s[0] as usize)
-                } else {
-                    None
-                }
+            .dec_intermediate_detected
+            .or_else(|| {
+                info.gate_proj_shape.and_then(|s| {
+                    if s.len() == 2 {
+                        Some(s[0] as usize)
+                    } else {
+                        None
+                    }
+                })
             })
             .unwrap_or(if dec_hidden >= 2048 { 6144 } else { 3072 });
 
-        // Encoder architecture: 24 layers = "large" encoder, 18 layers = "small" encoder
-        if info.has_enc_layer_18 {
+        // Encoder architecture: prefer explicit enc_d_model (handles pruned 1.7B encoders <=18L)
+        let is_large_enc = info
+            .enc_d_model_detected
+            .map_or(info.has_enc_layer_18, |d| d >= 1024);
+        if is_large_enc {
             // Large encoder (used by both 1.7B ASR and aligner 0.6B)
             cfg.enc_d_model = 1024;
-            cfg.enc_layers = 24;
+            cfg.enc_layers = info.enc_layers_detected.unwrap_or(24);
             cfg.enc_heads = 16;
             cfg.enc_head_dim = 64;
             cfg.enc_ffn_dim = 4096;
         } else {
             // Small encoder (0.6B ASR)
             cfg.enc_d_model = 896;
-            cfg.enc_layers = 18;
+            cfg.enc_layers = info.enc_layers_detected.unwrap_or(18);
             cfg.enc_heads = 14;
             cfg.enc_head_dim = 64;
             cfg.enc_ffn_dim = 3584;
+        }
+        if let Some(n_dec) = info.dec_layers_detected {
+            cfg.dec_layers = n_dec;
         }
 
         // enc_output_dim always matches dec_hidden (proj projects encoder output to decoder space)

@@ -706,7 +706,26 @@ impl Encoder {
         let scale = 1.0 / (head_dim as f32).sqrt();
         let tf = total_tokens * ffn_dim;
 
-        for layer in &self.layers {
+        let skip_mask = {
+            static MASK: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+            *MASK.get_or_init(|| {
+                let mut m = 0u64;
+                if let Ok(val) = std::env::var("QWEN_SKIP_ENC_LAYERS") {
+                    for part in val.split(',') {
+                        if let Ok(idx) = part.trim().parse::<u32>() {
+                            if idx < 64 {
+                                m |= 1u64 << idx;
+                            }
+                        }
+                    }
+                }
+                m
+            })
+        };
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            if (skip_mask & (1u64 << layer_idx)) != 0 {
+                continue;
+            }
             // Self-attention
             kernels::layer_norm(
                 &mut bufs.x_norm[..td],

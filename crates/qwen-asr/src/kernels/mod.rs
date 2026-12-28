@@ -92,6 +92,47 @@ const CBLAS_NO_TRANS: i32 = 111;
 #[cfg(feature = "blas")]
 const CBLAS_TRANS: i32 = 112;
 
+/// Accumulate `gram += h^T * h` where `h` is `[rows, cols]` row-major and `gram` is `[cols, cols]`.
+pub fn accumulate_gram_f32(gram: &mut [f32], h: &[f32], rows: usize, cols: usize) {
+    assert_eq!(gram.len(), cols * cols);
+    assert_eq!(h.len(), rows * cols);
+    if rows == 0 {
+        return;
+    }
+    #[cfg(feature = "blas")]
+    unsafe {
+        cblas_sgemm(
+            CBLAS_ROW_MAJOR,
+            CBLAS_TRANS,
+            CBLAS_NO_TRANS,
+            cols as i32,
+            cols as i32,
+            rows as i32,
+            1.0,
+            h.as_ptr(),
+            cols as i32,
+            h.as_ptr(),
+            cols as i32,
+            1.0,
+            gram.as_mut_ptr(),
+            cols as i32,
+        );
+    }
+    #[cfg(not(feature = "blas"))]
+    {
+        for r in 0..rows {
+            let row = &h[r * cols..(r + 1) * cols];
+            for i in 0..cols {
+                let a = row[i];
+                let dst = &mut gram[i * cols..(i + 1) * cols];
+                for j in 0..cols {
+                    dst[j] += a * row[j];
+                }
+            }
+        }
+    }
+}
+
 // Verbose flag
 static VERBOSE: AtomicI32 = AtomicI32::new(0);
 
@@ -1305,6 +1346,684 @@ fn int8_matvec_threaded(
 }
 
 #[cfg(feature = "kleidiai")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KleidiAiFormat {
+    Int8I8mm,
+    Int4Cx,
+    Int4C32Bl32,
+    Int4C32Bl64,
+    Int4C32Bl128,
+    Int4C32Bl64Nr4,
+    Int4C32Bl128Nr4,
+}
+
+#[cfg(feature = "kleidiai")]
+impl KleidiAiFormat {
+    pub const fn suffix(self) -> &'static str {
+        match self {
+            Self::Int8I8mm => "_kleidiai_i8mm_packed",
+            Self::Int4Cx => "_kleidiai_q4cx_packed",
+            Self::Int4C32Bl32 => "_kleidiai_q4c32_bl32_packed",
+            Self::Int4C32Bl64 => "_kleidiai_q4c32_bl64_packed",
+            Self::Int4C32Bl128 => "_kleidiai_q4c32_bl128_packed",
+            Self::Int4C32Bl64Nr4 => "_kleidiai_q4c32_bl64_nr4_packed",
+            Self::Int4C32Bl128Nr4 => "_kleidiai_q4c32_bl128_nr4_packed",
+        }
+    }
+
+    pub const fn block_length(self) -> Option<usize> {
+        match self {
+            Self::Int8I8mm | Self::Int4Cx => None,
+            Self::Int4C32Bl32 => Some(32),
+            Self::Int4C32Bl64 | Self::Int4C32Bl64Nr4 => Some(64),
+            Self::Int4C32Bl128 | Self::Int4C32Bl128Nr4 => Some(128),
+        }
+    }
+}
+
+#[cfg(feature = "kleidiai")]
+pub fn kleidiai_packed_rhs_size_for(
+    format: KleidiAiFormat,
+    in_dim: usize,
+    out_dim: usize,
+) -> usize {
+    match format {
+        KleidiAiFormat::Int8I8mm => kleidiai_packed_rhs_size(in_dim, out_dim),
+        KleidiAiFormat::Int4Cx => kleidiai_q4_cx_packed_rhs_size(in_dim, out_dim),
+        KleidiAiFormat::Int4C32Bl32 => kleidiai_q4_c32_packed_rhs_size(in_dim, out_dim, 32),
+        KleidiAiFormat::Int4C32Bl64 => kleidiai_q4_c32_packed_rhs_size(in_dim, out_dim, 64),
+        KleidiAiFormat::Int4C32Bl128 => kleidiai_q4_c32_packed_rhs_size(in_dim, out_dim, 128),
+        KleidiAiFormat::Int4C32Bl64Nr4 => kleidiai_q4_c32_nr4_packed_rhs_size(in_dim, out_dim, 64),
+        KleidiAiFormat::Int4C32Bl128Nr4 => kleidiai_q4_c32_nr4_packed_rhs_size(in_dim, out_dim, 128),
+    }
+}
+
+#[cfg(feature = "kleidiai")]
+pub fn kleidiai_q4_cx_packed_rhs_size(in_dim: usize, out_dim: usize) -> usize {
+    unsafe extern "C" {
+        fn kai_get_nr_matmul_clamp_f32_qai8dxp4x8_qsi4cxp8x8_8x8x32_neon_i8mm() -> usize;
+        fn kai_get_kr_matmul_clamp_f32_qai8dxp4x8_qsi4cxp8x8_8x8x32_neon_i8mm() -> usize;
+        fn kai_get_sr_matmul_clamp_f32_qai8dxp4x8_qsi4cxp8x8_8x8x32_neon_i8mm() -> usize;
+        fn kai_get_rhs_packed_size_rhs_pack_nxk_qsi4cxp_qs4cxs1s0(
+            n: usize,
+            k: usize,
+            nr: usize,
+            kr: usize,
+            sr: usize,
+        ) -> usize;
+    }
+    unsafe {
+        let nr = kai_get_nr_matmul_clamp_f32_qai8dxp4x8_qsi4cxp8x8_8x8x32_neon_i8mm();
+        let kr = kai_get_kr_matmul_clamp_f32_qai8dxp4x8_qsi4cxp8x8_8x8x32_neon_i8mm();
+        let sr = kai_get_sr_matmul_clamp_f32_qai8dxp4x8_qsi4cxp8x8_8x8x32_neon_i8mm();
+        kai_get_rhs_packed_size_rhs_pack_nxk_qsi4cxp_qs4cxs1s0(out_dim, in_dim, nr, kr, sr)
+    }
+}
+
+#[cfg(feature = "kleidiai")]
+pub fn kleidiai_q4_c32_packed_rhs_size(in_dim: usize, out_dim: usize, bl: usize) -> usize {
+    const KAI_DT_BF16: i32 = 0x0213;
+    unsafe extern "C" {
+        fn kai_get_nr_matmul_clamp_f32_qai8dxp4x8_qsi4c32p8x8_4x8x32_neon_i8mm() -> usize;
+        fn kai_get_kr_matmul_clamp_f32_qai8dxp4x8_qsi4c32p8x8_4x8x32_neon_i8mm() -> usize;
+        fn kai_get_sr_matmul_clamp_f32_qai8dxp4x8_qsi4c32p8x8_4x8x32_neon_i8mm() -> usize;
+        fn kai_get_rhs_packed_size_rhs_pack_nxk_qsi4c32p_qsu4c32s1s0(
+            n: usize,
+            k: usize,
+            nr: usize,
+            kr: usize,
+            sr: usize,
+            bl: usize,
+            scale_dt: i32,
+        ) -> usize;
+    }
+
+    unsafe {
+        let nr = kai_get_nr_matmul_clamp_f32_qai8dxp4x8_qsi4c32p8x8_4x8x32_neon_i8mm();
+        let kr = kai_get_kr_matmul_clamp_f32_qai8dxp4x8_qsi4c32p8x8_4x8x32_neon_i8mm();
+        let sr = kai_get_sr_matmul_clamp_f32_qai8dxp4x8_qsi4c32p8x8_4x8x32_neon_i8mm();
+        kai_get_rhs_packed_size_rhs_pack_nxk_qsi4c32p_qsu4c32s1s0(
+            out_dim,
+            in_dim,
+            nr,
+            kr,
+            sr,
+            bl,
+            KAI_DT_BF16,
+        )
+    }
+}
+
+#[cfg(feature = "kleidiai")]
+pub fn kleidiai_q4_c32_nr4_packed_rhs_size(in_dim: usize, out_dim: usize, bl: usize) -> usize {
+    const KAI_DT_BF16: i32 = 0x0213;
+    unsafe extern "C" {
+        fn kai_get_nr_matmul_clamp_f32_qai8dxp4x8_qsi4c32p4x8_16x4x32_neon_i8mm() -> usize;
+        fn kai_get_kr_matmul_clamp_f32_qai8dxp4x8_qsi4c32p4x8_16x4x32_neon_i8mm() -> usize;
+        fn kai_get_sr_matmul_clamp_f32_qai8dxp4x8_qsi4c32p4x8_16x4x32_neon_i8mm() -> usize;
+        fn kai_get_rhs_packed_size_rhs_pack_nxk_qsi4c32p_qsu4c32s1s0(
+            n: usize,
+            k: usize,
+            nr: usize,
+            kr: usize,
+            sr: usize,
+            bl: usize,
+            scale_dt: i32,
+        ) -> usize;
+    }
+
+    unsafe {
+        let nr = kai_get_nr_matmul_clamp_f32_qai8dxp4x8_qsi4c32p4x8_16x4x32_neon_i8mm();
+        let kr = kai_get_kr_matmul_clamp_f32_qai8dxp4x8_qsi4c32p4x8_16x4x32_neon_i8mm();
+        let sr = kai_get_sr_matmul_clamp_f32_qai8dxp4x8_qsi4c32p4x8_16x4x32_neon_i8mm();
+        kai_get_rhs_packed_size_rhs_pack_nxk_qsi4c32p_qsu4c32s1s0(
+            out_dim,
+            in_dim,
+            nr,
+            kr,
+            sr,
+            bl,
+            KAI_DT_BF16,
+        )
+    }
+}
+
+#[cfg(feature = "kleidiai")]
+#[allow(clippy::too_many_arguments)]
+pub fn linear_nobias_kleidiai_packed(
+    format: KleidiAiFormat,
+    y: &mut [f32],
+    x: &[f32],
+    rhs_packed: &[i8],
+    seq_len: usize,
+    in_dim: usize,
+    out_dim: usize,
+) {
+    linear_kleidiai_packed_shared(format, &mut [(y, rhs_packed, out_dim)], x, seq_len, in_dim);
+}
+
+#[cfg(feature = "kleidiai")]
+pub fn linear_kleidiai_packed_shared(
+    format: KleidiAiFormat,
+    projections: &mut [(&mut [f32], &[i8], usize)],
+    x: &[f32],
+    seq_len: usize,
+    in_dim: usize,
+) {
+    match format {
+        KleidiAiFormat::Int8I8mm => linear_int8_kleidiai_shared(projections, x, seq_len, in_dim),
+        KleidiAiFormat::Int4Cx => linear_int4_cx_kleidiai_impl(projections, x, seq_len, in_dim),
+        KleidiAiFormat::Int4C32Bl32 => {
+            linear_int4_c32_kleidiai_impl(projections, x, seq_len, in_dim, 32)
+        }
+        KleidiAiFormat::Int4C32Bl64 => {
+            linear_int4_c32_kleidiai_impl(projections, x, seq_len, in_dim, 64)
+        }
+        KleidiAiFormat::Int4C32Bl128 => {
+            linear_int4_c32_kleidiai_impl(projections, x, seq_len, in_dim, 128)
+        }
+        KleidiAiFormat::Int4C32Bl64Nr4 => {
+            linear_int4_c32_nr4_kleidiai_impl(projections, x, seq_len, in_dim, 64)
+        }
+        KleidiAiFormat::Int4C32Bl128Nr4 => {
+            linear_int4_c32_nr4_kleidiai_impl(projections, x, seq_len, in_dim, 128)
+        }
+    }
+}
+
+#[cfg(feature = "kleidiai")]
+fn linear_int4_cx_kleidiai_impl(
+    projections: &mut [(&mut [f32], &[i8], usize)],
+    x: &[f32],
+    seq_len: usize,
+    in_dim: usize,
+) {
+    use std::ffi::c_void;
+
+    unsafe extern "C" {
+        fn kai_run_matmul_clamp_f32_qai8dxp1x8_qsi4cxp8x8_1x8x32_neon_dotprod(
+            m: usize,
+            n: usize,
+            k: usize,
+            lhs_packed: *const c_void,
+            rhs_packed: *const c_void,
+            dst: *mut f32,
+            dst_stride_row: usize,
+            dst_stride_col: usize,
+            scalar_min: f32,
+            scalar_max: f32,
+        );
+        fn kai_get_mr_matmul_clamp_f32_qai8dxp4x8_qsi4cxp8x8_8x8x32_neon_i8mm() -> usize;
+        fn kai_get_nr_matmul_clamp_f32_qai8dxp4x8_qsi4cxp8x8_8x8x32_neon_i8mm() -> usize;
+        fn kai_get_kr_matmul_clamp_f32_qai8dxp4x8_qsi4cxp8x8_8x8x32_neon_i8mm() -> usize;
+        fn kai_get_sr_matmul_clamp_f32_qai8dxp4x8_qsi4cxp8x8_8x8x32_neon_i8mm() -> usize;
+        fn kai_get_lhs_packed_size_lhs_quant_pack_qai8dxp_f32(
+            m: usize,
+            k: usize,
+            mr: usize,
+            kr: usize,
+            sr: usize,
+        ) -> usize;
+        fn kai_run_lhs_quant_pack_qai8dxp_f32(
+            m: usize,
+            k: usize,
+            mr: usize,
+            kr: usize,
+            sr: usize,
+            m_idx_start: usize,
+            lhs: *const f32,
+            lhs_stride: usize,
+            lhs_packed: *mut c_void,
+        );
+        fn kai_get_rhs_packed_offset_matmul_clamp_f32_qai8dxp4x8_qsi4cxp8x8_8x8x32_neon_i8mm(
+            n_idx: usize,
+            k: usize,
+        ) -> usize;
+        fn kai_run_matmul_clamp_f32_qai8dxp4x8_qsi4cxp8x8_8x8x32_neon_i8mm(
+            m: usize,
+            n: usize,
+            k: usize,
+            lhs_packed: *const c_void,
+            rhs_packed: *const c_void,
+            dst: *mut f32,
+            dst_stride_row: usize,
+            dst_stride_col: usize,
+            scalar_min: f32,
+            scalar_max: f32,
+        );
+    }
+
+    debug_assert_eq!(x.len(), seq_len * in_dim);
+    for (y, rhs, out_dim) in projections.iter() {
+        assert_eq!(y.len(), seq_len * out_dim);
+        assert_eq!(rhs.len(), kleidiai_q4_cx_packed_rhs_size(in_dim, *out_dim));
+    }
+
+    let use_matvec = seq_len == 1 && KLEIDIAI_MATVEC_ENABLED.load(Ordering::Relaxed);
+    unsafe {
+        let mr = if use_matvec {
+            1
+        } else {
+            kai_get_mr_matmul_clamp_f32_qai8dxp4x8_qsi4cxp8x8_8x8x32_neon_i8mm()
+        };
+        let nr = kai_get_nr_matmul_clamp_f32_qai8dxp4x8_qsi4cxp8x8_8x8x32_neon_i8mm();
+        let kr = kai_get_kr_matmul_clamp_f32_qai8dxp4x8_qsi4cxp8x8_8x8x32_neon_i8mm();
+        let sr = kai_get_sr_matmul_clamp_f32_qai8dxp4x8_qsi4cxp8x8_8x8x32_neon_i8mm();
+        let run = if use_matvec {
+            kai_run_matmul_clamp_f32_qai8dxp1x8_qsi4cxp8x8_1x8x32_neon_dotprod
+        } else {
+            kai_run_matmul_clamp_f32_qai8dxp4x8_qsi4cxp8x8_8x8x32_neon_i8mm
+        };
+        let lhs_size =
+            kai_get_lhs_packed_size_lhs_quant_pack_qai8dxp_f32(seq_len, in_dim, mr, kr, sr);
+        let mut lhs_packed = kleidiai_lhs_scratch(lhs_size);
+
+        let pack_guard = ProfileGuard::new(&PROF.activation_pack);
+        kai_run_lhs_quant_pack_qai8dxp_f32(
+            seq_len,
+            in_dim,
+            mr,
+            kr,
+            sr,
+            0,
+            x.as_ptr(),
+            in_dim * size_of::<f32>(),
+            lhs_packed.as_mut_ptr().cast(),
+        );
+        drop(pack_guard);
+        let _matmul_guard = ProfileGuard::new(&PROF.packed_matmul);
+        let n_threads = get_num_threads();
+        for (y, rhs_packed, out_dim) in projections.iter_mut() {
+            let out_dim = *out_dim;
+            let parallel_large = in_dim.saturating_mul(out_dim) >= 1_048_576;
+            if n_threads > 1 && (seq_len >= 16 || parallel_large) {
+                let y_ptr = y.as_mut_ptr() as usize;
+                let rhs_ptr = rhs_packed.as_ptr() as usize;
+                let lhs_ptr = lhs_packed.as_ptr() as usize;
+                let total_blocks = out_dim.div_ceil(nr);
+
+                parallel_for(|tid, nt| {
+                    let blocks_per_thread = total_blocks.div_ceil(nt);
+                    let start_block = tid * blocks_per_thread;
+                    let end_block = (start_block + blocks_per_thread).min(total_blocks);
+                    if start_block >= end_block {
+                        return;
+                    }
+                    let n_start = start_block * nr;
+                    let n_len = (end_block - start_block) * nr;
+                    let n_actual = n_len.min(out_dim - n_start);
+
+                    let rhs_offset =
+                        kai_get_rhs_packed_offset_matmul_clamp_f32_qai8dxp4x8_qsi4cxp8x8_8x8x32_neon_i8mm(
+                            n_start, in_dim,
+                        );
+                    let local_rhs = (rhs_ptr as *const u8).add(rhs_offset);
+                    let local_dst = (y_ptr as *mut f32).add(n_start);
+
+                    run(
+                        seq_len,
+                        n_actual,
+                        in_dim,
+                        lhs_ptr as *const c_void,
+                        local_rhs as *const c_void,
+                        local_dst,
+                        out_dim * size_of::<f32>(),
+                        size_of::<f32>(),
+                        f32::NEG_INFINITY,
+                        f32::INFINITY,
+                    );
+                });
+            } else {
+                run(
+                    seq_len,
+                    out_dim,
+                    in_dim,
+                    lhs_packed.as_ptr().cast(),
+                    rhs_packed.as_ptr().cast(),
+                    y.as_mut_ptr(),
+                    out_dim * size_of::<f32>(),
+                    size_of::<f32>(),
+                    f32::NEG_INFINITY,
+                    f32::INFINITY,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(feature = "kleidiai")]
+fn linear_int4_c32_kleidiai_impl(
+    projections: &mut [(&mut [f32], &[i8], usize)],
+    x: &[f32],
+    seq_len: usize,
+    in_dim: usize,
+    bl: usize,
+) {
+    use std::ffi::c_void;
+
+    unsafe extern "C" {
+        fn kai_run_matmul_clamp_f32_qai8dxp1x8_qsi4c32p8x8_1x8x32_neon_dotprod(
+            m: usize,
+            n: usize,
+            k: usize,
+            bl: usize,
+            lhs_packed: *const c_void,
+            rhs_packed: *const c_void,
+            dst: *mut f32,
+            dst_stride_row: usize,
+            dst_stride_col: usize,
+            scalar_min: f32,
+            scalar_max: f32,
+        );
+        fn kai_get_mr_matmul_clamp_f32_qai8dxp4x8_qsi4c32p8x8_4x8x32_neon_i8mm() -> usize;
+        fn kai_get_nr_matmul_clamp_f32_qai8dxp4x8_qsi4c32p8x8_4x8x32_neon_i8mm() -> usize;
+        fn kai_get_kr_matmul_clamp_f32_qai8dxp4x8_qsi4c32p8x8_4x8x32_neon_i8mm() -> usize;
+        fn kai_get_sr_matmul_clamp_f32_qai8dxp4x8_qsi4c32p8x8_4x8x32_neon_i8mm() -> usize;
+        fn kai_get_lhs_packed_size_lhs_quant_pack_qai8dxp_f32(
+            m: usize,
+            k: usize,
+            mr: usize,
+            kr: usize,
+            sr: usize,
+        ) -> usize;
+        fn kai_run_lhs_quant_pack_qai8dxp_f32(
+            m: usize,
+            k: usize,
+            mr: usize,
+            kr: usize,
+            sr: usize,
+            m_idx_start: usize,
+            lhs: *const f32,
+            lhs_stride: usize,
+            lhs_packed: *mut c_void,
+        );
+        fn kai_get_rhs_packed_offset_matmul_clamp_f32_qai8dxp4x8_qsi4c32p8x8_4x8x32_neon_i8mm(
+            n_idx: usize,
+            k: usize,
+            bl: usize,
+        ) -> usize;
+        fn kai_run_matmul_clamp_f32_qai8dxp4x8_qsi4c32p8x8_4x8x32_neon_i8mm(
+            m: usize,
+            n: usize,
+            k: usize,
+            bl: usize,
+            lhs_packed: *const c_void,
+            rhs_packed: *const c_void,
+            dst: *mut f32,
+            dst_stride_row: usize,
+            dst_stride_col: usize,
+            scalar_min: f32,
+            scalar_max: f32,
+        );
+    }
+
+    debug_assert_eq!(x.len(), seq_len * in_dim);
+    for (y, rhs, out_dim) in projections.iter() {
+        assert_eq!(y.len(), seq_len * out_dim);
+        assert_eq!(rhs.len(), kleidiai_q4_c32_packed_rhs_size(in_dim, *out_dim, bl));
+    }
+
+    let use_matvec = seq_len == 1 && KLEIDIAI_MATVEC_ENABLED.load(Ordering::Relaxed);
+    unsafe {
+        let mr = if use_matvec {
+            1
+        } else {
+            kai_get_mr_matmul_clamp_f32_qai8dxp4x8_qsi4c32p8x8_4x8x32_neon_i8mm()
+        };
+        let nr = kai_get_nr_matmul_clamp_f32_qai8dxp4x8_qsi4c32p8x8_4x8x32_neon_i8mm();
+        let kr = kai_get_kr_matmul_clamp_f32_qai8dxp4x8_qsi4c32p8x8_4x8x32_neon_i8mm();
+        let sr = kai_get_sr_matmul_clamp_f32_qai8dxp4x8_qsi4c32p8x8_4x8x32_neon_i8mm();
+        let run = if use_matvec {
+            kai_run_matmul_clamp_f32_qai8dxp1x8_qsi4c32p8x8_1x8x32_neon_dotprod
+        } else {
+            kai_run_matmul_clamp_f32_qai8dxp4x8_qsi4c32p8x8_4x8x32_neon_i8mm
+        };
+        let lhs_size =
+            kai_get_lhs_packed_size_lhs_quant_pack_qai8dxp_f32(seq_len, in_dim, mr, kr, sr);
+        let mut lhs_packed = kleidiai_lhs_scratch(lhs_size);
+
+        let pack_guard = ProfileGuard::new(&PROF.activation_pack);
+        kai_run_lhs_quant_pack_qai8dxp_f32(
+            seq_len,
+            in_dim,
+            mr,
+            kr,
+            sr,
+            0,
+            x.as_ptr(),
+            in_dim * size_of::<f32>(),
+            lhs_packed.as_mut_ptr().cast(),
+        );
+        drop(pack_guard);
+        let _matmul_guard = ProfileGuard::new(&PROF.packed_matmul);
+        let n_threads = get_num_threads();
+        for (y, rhs_packed, out_dim) in projections.iter_mut() {
+            let out_dim = *out_dim;
+            let parallel_large = in_dim.saturating_mul(out_dim) >= 1_048_576;
+            if n_threads > 1 && (seq_len >= 16 || parallel_large) {
+                let y_ptr = y.as_mut_ptr() as usize;
+                let rhs_ptr = rhs_packed.as_ptr() as usize;
+                let lhs_ptr = lhs_packed.as_ptr() as usize;
+                let total_blocks = out_dim.div_ceil(nr);
+
+                parallel_for(|tid, nt| {
+                    let blocks_per_thread = total_blocks.div_ceil(nt);
+                    let start_block = tid * blocks_per_thread;
+                    let end_block = (start_block + blocks_per_thread).min(total_blocks);
+                    if start_block >= end_block {
+                        return;
+                    }
+                    let n_start = start_block * nr;
+                    let n_len = (end_block - start_block) * nr;
+                    let n_actual = n_len.min(out_dim - n_start);
+
+                    let rhs_offset =
+                        kai_get_rhs_packed_offset_matmul_clamp_f32_qai8dxp4x8_qsi4c32p8x8_4x8x32_neon_i8mm(
+                            n_start, in_dim, bl,
+                        );
+                    let local_rhs = (rhs_ptr as *const u8).add(rhs_offset);
+                    let local_dst = (y_ptr as *mut f32).add(n_start);
+
+                    run(
+                        seq_len,
+                        n_actual,
+                        in_dim,
+                        bl,
+                        lhs_ptr as *const c_void,
+                        local_rhs as *const c_void,
+                        local_dst,
+                        out_dim * size_of::<f32>(),
+                        size_of::<f32>(),
+                        f32::NEG_INFINITY,
+                        f32::INFINITY,
+                    );
+                });
+            } else {
+                run(
+                    seq_len,
+                    out_dim,
+                    in_dim,
+                    bl,
+                    lhs_packed.as_ptr().cast(),
+                    rhs_packed.as_ptr().cast(),
+                    y.as_mut_ptr(),
+                    out_dim * size_of::<f32>(),
+                    size_of::<f32>(),
+                    f32::NEG_INFINITY,
+                    f32::INFINITY,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(feature = "kleidiai")]
+fn linear_int4_c32_nr4_kleidiai_impl(
+    projections: &mut [(&mut [f32], &[i8], usize)],
+    x: &[f32],
+    seq_len: usize,
+    in_dim: usize,
+    bl: usize,
+) {
+    use std::ffi::c_void;
+
+    unsafe extern "C" {
+        fn kai_run_matmul_clamp_f32_qai8dxp1x8_qsi4c32p4x8_1x4x32_neon_dotprod(
+            m: usize,
+            n: usize,
+            k: usize,
+            bl: usize,
+            lhs_packed: *const c_void,
+            rhs_packed: *const c_void,
+            dst: *mut f32,
+            dst_stride_row: usize,
+            dst_stride_col: usize,
+            scalar_min: f32,
+            scalar_max: f32,
+        );
+        fn kai_get_mr_matmul_clamp_f32_qai8dxp4x8_qsi4c32p4x8_16x4x32_neon_i8mm() -> usize;
+        fn kai_get_nr_matmul_clamp_f32_qai8dxp4x8_qsi4c32p4x8_16x4x32_neon_i8mm() -> usize;
+        fn kai_get_kr_matmul_clamp_f32_qai8dxp4x8_qsi4c32p4x8_16x4x32_neon_i8mm() -> usize;
+        fn kai_get_sr_matmul_clamp_f32_qai8dxp4x8_qsi4c32p4x8_16x4x32_neon_i8mm() -> usize;
+        fn kai_get_lhs_packed_size_lhs_quant_pack_qai8dxp_f32(
+            m: usize,
+            k: usize,
+            mr: usize,
+            kr: usize,
+            sr: usize,
+        ) -> usize;
+        fn kai_run_lhs_quant_pack_qai8dxp_f32(
+            m: usize,
+            k: usize,
+            mr: usize,
+            kr: usize,
+            sr: usize,
+            m_idx_start: usize,
+            lhs: *const f32,
+            lhs_stride: usize,
+            lhs_packed: *mut c_void,
+        );
+        fn kai_get_rhs_packed_offset_matmul_clamp_f32_qai8dxp4x8_qsi4c32p4x8_16x4x32_neon_i8mm(
+            n_idx: usize,
+            k: usize,
+            bl: usize,
+        ) -> usize;
+        fn kai_run_matmul_clamp_f32_qai8dxp4x8_qsi4c32p4x8_16x4x32_neon_i8mm(
+            m: usize,
+            n: usize,
+            k: usize,
+            bl: usize,
+            lhs_packed: *const c_void,
+            rhs_packed: *const c_void,
+            dst: *mut f32,
+            dst_stride_row: usize,
+            dst_stride_col: usize,
+            scalar_min: f32,
+            scalar_max: f32,
+        );
+    }
+
+    debug_assert_eq!(x.len(), seq_len * in_dim);
+    for (y, rhs, out_dim) in projections.iter() {
+        assert_eq!(y.len(), seq_len * out_dim);
+        assert_eq!(rhs.len(), kleidiai_q4_c32_nr4_packed_rhs_size(in_dim, *out_dim, bl));
+    }
+
+    let use_matvec = seq_len == 1 && KLEIDIAI_MATVEC_ENABLED.load(Ordering::Relaxed);
+    unsafe {
+        let mr = if use_matvec {
+            1
+        } else {
+            kai_get_mr_matmul_clamp_f32_qai8dxp4x8_qsi4c32p4x8_16x4x32_neon_i8mm()
+        };
+        let nr = kai_get_nr_matmul_clamp_f32_qai8dxp4x8_qsi4c32p4x8_16x4x32_neon_i8mm();
+        let kr = kai_get_kr_matmul_clamp_f32_qai8dxp4x8_qsi4c32p4x8_16x4x32_neon_i8mm();
+        let sr = kai_get_sr_matmul_clamp_f32_qai8dxp4x8_qsi4c32p4x8_16x4x32_neon_i8mm();
+        let run = if use_matvec {
+            kai_run_matmul_clamp_f32_qai8dxp1x8_qsi4c32p4x8_1x4x32_neon_dotprod
+        } else {
+            kai_run_matmul_clamp_f32_qai8dxp4x8_qsi4c32p4x8_16x4x32_neon_i8mm
+        };
+        let lhs_size =
+            kai_get_lhs_packed_size_lhs_quant_pack_qai8dxp_f32(seq_len, in_dim, mr, kr, sr);
+        let mut lhs_packed = kleidiai_lhs_scratch(lhs_size);
+
+        let pack_guard = ProfileGuard::new(&PROF.activation_pack);
+        kai_run_lhs_quant_pack_qai8dxp_f32(
+            seq_len,
+            in_dim,
+            mr,
+            kr,
+            sr,
+            0,
+            x.as_ptr(),
+            in_dim * size_of::<f32>(),
+            lhs_packed.as_mut_ptr().cast(),
+        );
+        drop(pack_guard);
+        let _matmul_guard = ProfileGuard::new(&PROF.packed_matmul);
+        let n_threads = get_num_threads();
+        for (y, rhs_packed, out_dim) in projections.iter_mut() {
+            let out_dim = *out_dim;
+            let parallel_large = in_dim.saturating_mul(out_dim) >= 1_048_576;
+            if n_threads > 1 && (seq_len >= 16 || parallel_large) {
+                let y_ptr = y.as_mut_ptr() as usize;
+                let rhs_ptr = rhs_packed.as_ptr() as usize;
+                let lhs_ptr = lhs_packed.as_ptr() as usize;
+                let total_blocks = out_dim.div_ceil(nr);
+
+                parallel_for(|tid, nt| {
+                    let blocks_per_thread = total_blocks.div_ceil(nt);
+                    let start_block = tid * blocks_per_thread;
+                    let end_block = (start_block + blocks_per_thread).min(total_blocks);
+                    if start_block >= end_block {
+                        return;
+                    }
+                    let n_start = start_block * nr;
+                    let n_len = (end_block - start_block) * nr;
+                    let n_actual = n_len.min(out_dim - n_start);
+
+                    let rhs_offset =
+                        kai_get_rhs_packed_offset_matmul_clamp_f32_qai8dxp4x8_qsi4c32p4x8_16x4x32_neon_i8mm(
+                            n_start, in_dim, bl,
+                        );
+                    let local_rhs = (rhs_ptr as *const u8).add(rhs_offset);
+                    let local_dst = (y_ptr as *mut f32).add(n_start);
+
+                    run(
+                        seq_len,
+                        n_actual,
+                        in_dim,
+                        bl,
+                        lhs_ptr as *const c_void,
+                        local_rhs as *const c_void,
+                        local_dst,
+                        out_dim * size_of::<f32>(),
+                        size_of::<f32>(),
+                        f32::NEG_INFINITY,
+                        f32::INFINITY,
+                    );
+                });
+            } else {
+                run(
+                    seq_len,
+                    out_dim,
+                    in_dim,
+                    bl,
+                    lhs_packed.as_ptr().cast(),
+                    rhs_packed.as_ptr().cast(),
+                    y.as_mut_ptr(),
+                    out_dim * size_of::<f32>(),
+                    size_of::<f32>(),
+                    f32::NEG_INFINITY,
+                    f32::INFINITY,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(feature = "kleidiai")]
 pub fn kleidiai_packed_rhs_size(in_dim: usize, out_dim: usize) -> usize {
     unsafe extern "C" {
         fn kai_get_nr_matmul_clamp_f32_qai8dxp4x8_qsi8cxp4x8_16x4_neon_i8mm() -> usize;
@@ -1470,8 +2189,8 @@ fn linear_int8_kleidiai_impl(
         let n_threads = get_num_threads();
         for (y, rhs_packed, out_dim) in projections.iter_mut() {
             let out_dim = *out_dim;
-            let parallel_matvec = use_matvec && in_dim.saturating_mul(out_dim) >= 1_048_576;
-            if n_threads > 1 && (seq_len >= 16 || parallel_matvec) {
+            let parallel_large = in_dim.saturating_mul(out_dim) >= 1_048_576;
+            if n_threads > 1 && (seq_len >= 16 || parallel_large) {
                 let y_ptr = y.as_mut_ptr() as usize;
                 let rhs_ptr = rhs_packed.as_ptr() as usize;
                 let lhs_ptr = lhs_packed.as_ptr() as usize;

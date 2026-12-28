@@ -111,16 +111,50 @@ impl QwenCtx {
 
         let ms = MultiSafetensors::open(model_dir)?;
 
-        // Detect model variant from tensor shapes
+        // Detect model variant and actual layer counts from tensor shapes
+        let enc_layers_detected = (0..crate::config::MAX_ENC_LAYERS)
+            .take_while(|i| {
+                ms.has_tensor(&format!(
+                    "thinker.audio_tower.layers.{i}.self_attn_layer_norm.weight"
+                ))
+            })
+            .count();
+        let dec_layers_detected = (0..crate::config::MAX_DEC_LAYERS)
+            .take_while(|i| {
+                ms.has_tensor(&format!(
+                    "thinker.model.layers.{i}.input_layernorm.weight"
+                ))
+            })
+            .count();
+        let enc_d_model_detected = ms
+            .find("thinker.audio_tower.proj1.bias")
+            .and_then(|(_, t)| t.shape.first().map(|&d| d as usize));
+        let dec_intermediate_detected = ms
+            .get_i8_ptr("thinker.model.dec_intermediate")
+            .and_then(|(ptr, len)| {
+                if len == 4 {
+                    let b = unsafe { std::slice::from_raw_parts(ptr as *const u8, 4) };
+                    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
+                } else {
+                    None
+                }
+            });
         let info = crate::config::DetectInfo {
             has_enc_layer_18: ms
                 .has_tensor("thinker.audio_tower.layers.18.self_attn.q_proj.weight")
                 || ms.has_tensor(
                     "thinker.audio_tower.layers.18.self_attn.q_proj.weight_kleidiai_i8mm_packed",
                 ),
-            lm_head_shape: ms
-                .find("thinker.lm_head.weight")
-                .map(|(_, t)| t.shape.as_slice()),
+            enc_layers_detected: (enc_layers_detected > 0).then_some(enc_layers_detected),
+            dec_layers_detected: (dec_layers_detected > 0).then_some(dec_layers_detected),
+            enc_d_model_detected,
+            dec_intermediate_detected,
+            lm_head_shape: if ms.has_tensor("thinker.lm_head.active_token_ids") {
+                None
+            } else {
+                ms.find("thinker.lm_head.weight")
+                    .map(|(_, t)| t.shape.as_slice())
+            },
             embed_tokens_shape: ms
                 .find("thinker.model.embed_tokens.weight")
                 .map(|(_, t)| t.shape.as_slice()),
