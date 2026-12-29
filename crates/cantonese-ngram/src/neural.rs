@@ -138,6 +138,19 @@ impl NeuralLanguageModel {
         let Self::Kblm(m) = self;
         m.english_suggestions_with_coords(left, typed, limit, geometry, points, touch)
     }
+    pub fn reconsider_english_with_coords(
+        &mut self,
+        left: &str,
+        typed: &str,
+        right: &str,
+        limit: usize,
+        geometry: &[f32],
+        points: &[f32],
+        touch: Option<&crate::touch::TouchScorer>,
+    ) -> Result<crate::cnn::EnglishSuggestions, String> {
+        let Self::Kblm(m) = self;
+        m.reconsider_english_with_coords(left, typed, right, limit, geometry, points, touch)
+    }
     pub fn swipe_suggestions(
         &mut self,
         encoder: &crate::swipe::SwipeEncoder,

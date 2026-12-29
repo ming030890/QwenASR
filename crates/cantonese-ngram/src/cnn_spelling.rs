@@ -52,14 +52,37 @@ pub fn accept(
     bayes_log_odds: Option<f64>,
     has_touch: bool,
 ) -> bool {
-    let policy = policy();
     if word.eq_ignore_ascii_case(typed) && word != typed {
         return true;
     }
+    let Some(logit) = accept_logit(
+        typed, known, word, completed, score, edits, runner, literal,
+        mid_sentence_cap, channel_cost, channel_cost_margin, bayes_log_odds, has_touch,
+    ) else {
+        return false;
+    };
+    1.0 / (1.0 + (-logit).exp()) >= policy().threshold
+}
 
+pub fn accept_logit(
+    typed: &str,
+    known: bool,
+    word: &str,
+    completed: usize,
+    score: f32,
+    edits: u8,
+    runner: Option<(f32, u8, usize, &str, f64)>,
+    literal: Option<f32>,
+    mid_sentence_cap: bool,
+    channel_cost: f64,
+    channel_cost_margin: f64,
+    bayes_log_odds: Option<f64>,
+    has_touch: bool,
+) -> Option<f64> {
+    let policy = policy();
     if (known && (policy.preserve_known_words || literal.is_none())) ||
         typed.len() < policy.minimum_observed_length || word.len() < policy.minimum_candidate_length {
-        return false;
+        return None;
     }
 
     let is_split = word.contains(' ');
@@ -177,7 +200,18 @@ pub fn accept(
         }
     }
     let logit = policy.b2 + (0..24).map(|i| hidden[i] * policy.w2[i]).sum::<f64>();
-    1.0 / (1.0 + (-logit).exp()) >= policy.threshold
+    Some(logit)
+}
+
+/// Calibrated 9-feature right-context revision acceptance (fitted on quarantined full sentences).
+pub fn accept_revision(features: [f64; 9]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct RevPolicy { means: [f64; 9], scales: [f64; 9], weights: [f64; 10], threshold: f64 }
+    static REV_POLICY: std::sync::OnceLock<RevPolicy> = std::sync::OnceLock::new();
+    let p = REV_POLICY.get_or_init(|| serde_json::from_str(include_str!("english_revision_acceptance.json"))
+        .expect("Invalid English revision acceptance policy"));
+    let z = p.weights[0] + (0..9).map(|i| p.weights[i + 1] * (features[i] - p.means[i]) / p.scales[i]).sum::<f64>();
+    1.0 / (1.0 + (-z).exp()) >= p.threshold
 }
 
 /// A spelling feature, never a blanket veto or an automatic replacement rule.

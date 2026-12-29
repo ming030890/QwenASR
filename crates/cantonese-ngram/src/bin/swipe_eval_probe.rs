@@ -241,6 +241,8 @@ fn eval_split(
     let mut has_ctx_total = 0usize;
     let mut has_ctx_top1_iso = 0usize;
     let mut has_ctx_top1_ctx = 0usize;
+    let mut len_tot = [0usize; 4]; // 1-2, 3-4, 5-6, 7+
+    let mut len_hit = [0usize; 4];
 
     let mut latencies_us = Vec::with_capacity(samples.len());
     let t_start = Instant::now();
@@ -302,6 +304,17 @@ fn eval_split(
         }
         if ctx_hit1 {
             top1_ctx += 1;
+        }
+        let n_alpha = s.lower.bytes().filter(|b| b.is_ascii_alphabetic()).count();
+        let lb = match n_alpha {
+            0..=2 => 0,
+            3..=4 => 1,
+            5..=6 => 2,
+            _ => 3,
+        };
+        len_tot[lb] += 1;
+        if ctx_hit1 {
+            len_hit[lb] += 1;
         }
         if ctx_hit3 {
             top3_ctx += 1;
@@ -365,6 +378,13 @@ fn eval_split(
             100.0 * apos_top1_ctx as f64 / apos_total as f64
         );
     }
+    println!(
+        "  By Length (Top-1): 1-2={:.2}% ({}/{}) | 3-4={:.2}% ({}/{}) | 5-6={:.2}% ({}/{}) | 7+={:.2}% ({}/{})",
+        100.0 * len_hit[0] as f64 / len_tot[0].max(1) as f64, len_hit[0], len_tot[0],
+        100.0 * len_hit[1] as f64 / len_tot[1].max(1) as f64, len_hit[1], len_tot[1],
+        100.0 * len_hit[2] as f64 / len_tot[2].max(1) as f64, len_hit[2], len_tot[2],
+        100.0 * len_hit[3] as f64 / len_tot[3].max(1) as f64, len_hit[3], len_tot[3],
+    );
     println!(
         "  End-to-End CPU Latency (featurize + INT8 Conformer + 169k-trie + CNN LM): mean={:.3}ms | p50={:.3}ms | p95={:.3}ms | p99={:.3}ms",
         mean_ms, p50_ms, p95_ms, p99_ms
@@ -464,42 +484,65 @@ fn tune_on_dev(
         100.0 * best_score.1 as f64 / cached.len() as f64,
     );
 
-    // Stage 1: Coarse joint grid over LM fusion weights (unigram_weight, context_weight, length_bonus)
-    for &uni_w in &[0.38f32, 0.46, 0.54, 0.62] {
-        for &ctx_w in &[0.90f32, 1.05, 1.20, 1.35, 1.50] {
-            for &len_b in &[0.28f32, 0.36, 0.44] {
-                let cfg = SwipeDecodeConfig {
-                    unigram_weight: uni_w,
-                    context_weight: ctx_w,
-                    length_bonus: len_b,
-                    ..best_cfg
-                };
-                if !passes_multi_device_invariance(encoder, lm, &cfg) {
-                    continue;
-                }
-                let sc = eval_cfg(&cfg, lm);
-                if sc > best_score {
-                    best_score = sc;
-                    best_cfg = cfg;
-                    println!(
-                        "  [stage1 new best] uni={:.2} ctx={:.2} len={:.2} -> Top-1={:.2}% ({}/{}) Exact={:.2}% Top-3={:.2}%",
-                        cfg.unigram_weight,
-                        cfg.context_weight,
-                        cfg.length_bonus,
-                        100.0 * sc.0 as f64 / cached.len() as f64,
-                        sc.0,
-                        cached.len(),
-                        100.0 * sc.1 as f64 / cached.len() as f64,
-                        100.0 * sc.2 as f64 / cached.len() as f64,
-                    );
-                }
+    // Stage 1: Decoupled 2D grid over beam_length_bonus (frontier heuristic) vs final length_bonus
+    for &beam_len in &[0.50f32, 1.50, 2.50, 3.50] {
+        for &final_len in &[0.30f32, 0.80, 1.40, 2.00, 2.60, 3.20] {
+            let cfg = SwipeDecodeConfig {
+                beam_length_bonus: beam_len,
+                length_bonus: final_len,
+                ..best_cfg
+            };
+            if !passes_multi_device_invariance(encoder, lm, &cfg) {
+                continue;
+            }
+            let sc = eval_cfg(&cfg, lm);
+            println!(
+                "  [grid] beam_len={:.2} final_len={:.2} -> Top-1={:.2}% ({}/{}) Exact={:.2}% Top-3={:.2}%",
+                beam_len,
+                final_len,
+                100.0 * sc.0 as f64 / cached.len() as f64,
+                sc.0,
+                cached.len(),
+                100.0 * sc.1 as f64 / cached.len() as f64,
+                100.0 * sc.2 as f64 / cached.len() as f64,
+            );
+            if sc > best_score {
+                best_score = sc;
+                best_cfg = cfg;
             }
         }
     }
 
-    // Stage 2: Coordinate refinement over start_weight, end_weight, lookahead_weight, ctx_gain_clamp, and fine LM step
-    for &st_w in &[0.38f32, 0.45, 0.50, 0.55, 0.62] {
-        for &en_w in &[0.38f32, 0.45, 0.50, 0.55, 0.62] {
+    // Stage 2: Coordinate refinement over beta_LM, alpha, start_weight, end_weight, lookahead_weight
+    for &uni_w in &[0.40f32, 0.50, 0.60, 0.70] {
+        for &ctx_w in &[0.90f32, 0.94, 0.96, 0.98] {
+            let cfg = SwipeDecodeConfig {
+                unigram_weight: uni_w,
+                context_weight: ctx_w,
+                ..best_cfg
+            };
+            if !passes_multi_device_invariance(encoder, lm, &cfg) {
+                continue;
+            }
+            let sc = eval_cfg(&cfg, lm);
+            if sc > best_score {
+                best_score = sc;
+                best_cfg = cfg;
+                println!(
+                    "  [stage2 lm] beta={:.2} alpha={:.3} -> Top-1={:.2}% ({}/{}) Top-3={:.2}%",
+                    uni_w,
+                    ctx_w,
+                    100.0 * sc.0 as f64 / cached.len() as f64,
+                    sc.0,
+                    cached.len(),
+                    100.0 * sc.2 as f64 / cached.len() as f64,
+                );
+            }
+        }
+    }
+
+    for &st_w in &[0.25f32, 0.40, 0.55, 0.70] {
+        for &en_w in &[0.10f32, 0.25, 0.40, 0.55] {
             let cfg = SwipeDecodeConfig {
                 start_weight: st_w,
                 end_weight: en_w,
@@ -517,7 +560,7 @@ fn tune_on_dev(
         }
     }
 
-    for &lk_w in &[0.12f32, 0.16, 0.20, 0.24, 0.28] {
+    for &lk_w in &[0.20f32, 0.30, 0.40, 0.50] {
         let cfg = SwipeDecodeConfig {
             lookahead_weight: lk_w,
             ..best_cfg
@@ -533,34 +576,17 @@ fn tune_on_dev(
         }
     }
 
-    for &(g_min, g_max) in &[(-8.0f32, 8.0f32), (-6.0, 8.0), (-6.0, 10.0), (-5.0, 8.0), (-5.0, 9.0)] {
-        let cfg = SwipeDecodeConfig {
-            ctx_gain_min: g_min,
-            ctx_gain_max: g_max,
-            ..best_cfg
-        };
-        if !passes_multi_device_invariance(encoder, lm, &cfg) {
-            continue;
-        }
-        let sc = eval_cfg(&cfg, lm);
-        if sc > best_score {
-            best_score = sc;
-            best_cfg = cfg;
-            println!("  [stage2 clamp] [{:.1},{:.1}] -> Top-1={:.2}% ({}/{})", g_min, g_max, 100.0 * sc.0 as f64 / cached.len() as f64, sc.0, cached.len());
-        }
-    }
-
-    // Stage 3: Fine local neighborhood around best (unigram_weight, context_weight, length_bonus)
+    // Stage 3: Fine local neighborhood around best (beam_len, final_len, beta)
+    let base_bl = best_cfg.beam_length_bonus;
+    let base_fl = best_cfg.length_bonus;
     let base_u = best_cfg.unigram_weight;
-    let base_c = best_cfg.context_weight;
-    let base_l = best_cfg.length_bonus;
-    for du in [-0.04f32, 0.0, 0.04] {
-        for dc in [-0.06f32, 0.0, 0.06] {
-            for dl in [-0.03f32, 0.0, 0.03] {
+    for dbl in [-0.40f32, 0.0, 0.40] {
+        for dfl in [-0.25f32, 0.0, 0.25] {
+            for du in [-0.05f32, 0.0, 0.05] {
                 let cfg = SwipeDecodeConfig {
+                    beam_length_bonus: (base_bl + dbl).max(0.0),
+                    length_bonus: (base_fl + dfl).max(0.0),
                     unigram_weight: (base_u + du).max(0.05),
-                    context_weight: (base_c + dc).max(0.05),
-                    length_bonus: (base_l + dl).max(0.0),
                     ..best_cfg
                 };
                 if !passes_multi_device_invariance(encoder, lm, &cfg) {
@@ -571,10 +597,10 @@ fn tune_on_dev(
                     best_score = sc;
                     best_cfg = cfg;
                     println!(
-                        "  [stage3 fine] uni={:.2} ctx={:.2} len={:.2} -> Top-1={:.2}% ({}/{}) Exact={:.2}%",
-                        cfg.unigram_weight,
-                        cfg.context_weight,
+                        "  [stage3 fine] beam_len={:.2} final_len={:.2} beta={:.2} -> Top-1={:.2}% ({}/{}) Exact={:.2}%",
+                        cfg.beam_length_bonus,
                         cfg.length_bonus,
+                        cfg.unigram_weight,
                         100.0 * sc.0 as f64 / cached.len() as f64,
                         sc.0,
                         cached.len(),
@@ -706,6 +732,126 @@ fn check_multi_device_invariance(encoder: &SwipeEncoder, lm: &mut NeuralLanguage
     }
 }
 
+#[derive(Deserialize)]
+struct UserSwipeRow {
+    left: String,
+    target: String,
+    signal: String,
+    centers: Vec<f32>,
+    points: Vec<f32>,
+}
+
+fn eval_user_jsonl(
+    path: &PathBuf,
+    encoder: &SwipeEncoder,
+    lm: &mut NeuralLanguageModel,
+    cfg: &SwipeDecodeConfig,
+    diagnose: bool,
+) {
+    let raw = std::fs::read_to_string(path).expect("read user swipe jsonl");
+    let rows: Vec<UserSwipeRow> = raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("parse user swipe row"))
+        .collect();
+    let mut total = 0usize;
+    let mut top1 = 0usize;
+    let mut top3 = 0usize;
+    let mut top8 = 0usize;
+    let mut in_beam = 0usize;
+    let mut hard_total = 0usize;
+    let mut hard_top1 = 0usize;
+    let mut hard_top3 = 0usize;
+    let mut hard_top8 = 0usize;
+    let mut hard_in_beam = 0usize;
+    let mut lats = Vec::with_capacity(rows.len());
+
+    for r in &rows {
+        if r.centers.len() != 52 || r.points.len() < 6 || r.points.len() % 3 != 0 {
+            continue;
+        }
+        let t0 = Instant::now();
+        let feats = SwipeEncoder::featurize(&r.points, &r.centers).unwrap();
+        let (ctc, start, end) = encoder.forward(&feats).unwrap();
+        let cands = lm
+            .swipe_suggestions_from_posteriors(
+                &r.left, &ctc, &start, &end, false, false, true, cfg, 128,
+            )
+            .unwrap();
+        lats.push(t0.elapsed().as_secs_f64() * 1e3);
+        let tgt = r.target.to_ascii_lowercase();
+        let pos = cands.iter().position(|c| c.word.to_ascii_lowercase() == tgt);
+        total += 1;
+        let is_hard = r.signal != "swipe_accepted";
+        if is_hard {
+            hard_total += 1;
+        }
+        if let Some(p) = pos {
+            in_beam += 1;
+            if is_hard { hard_in_beam += 1; }
+            if p == 0 {
+                top1 += 1;
+                if is_hard { hard_top1 += 1; }
+            }
+            if p < 3 {
+                top3 += 1;
+                if is_hard { hard_top3 += 1; }
+            }
+            if p < 8 {
+                top8 += 1;
+                if is_hard { hard_top8 += 1; }
+            }
+        }
+        if diagnose && pos != Some(0) {
+            let letters: Vec<usize> = tgt
+                .bytes()
+                .filter(|b| b.is_ascii_lowercase())
+                .map(|b| (b - b'a') as usize)
+                .collect();
+            let best_s = start.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let best_e = end.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let ds = letters.first().map(|&c| start[c] - best_s).unwrap_or(0.0);
+            let de = letters.last().map(|&c| end[c] - best_e).unwrap_or(0.0);
+            let top5: Vec<String> = cands
+                .iter()
+                .take(5)
+                .map(|c| format!("{}({:.1}={:.1}+{:.1})", c.word, c.score, c.acoustic_score, c.lm_score))
+                .collect();
+            let rank_str = match pos {
+                Some(p) => {
+                    let c = &cands[p];
+                    format!("#{} ({:.1}={:.1}+{:.1})", p + 1, c.score, c.acoustic_score, c.lm_score)
+                }
+                None => "NOT_IN_BEAM".to_string(),
+            };
+            println!(
+                "  [{}] tgt='{}' left='{}' rank={} dStart={:.2} dEnd={:.2} | top5={:?}",
+                if is_hard { &r.signal } else { "ACCEPTED_FLIP" },
+                r.target,
+                r.left.chars().rev().take(24).collect::<String>().chars().rev().collect::<String>(),
+                rank_str,
+                ds,
+                de,
+                top5,
+            );
+        }
+    }
+    lats.sort_by(f64::total_cmp);
+    let med = lats.get(lats.len() / 2).copied().unwrap_or(0.0);
+    let p95 = lats.get((lats.len() * 95) / 100).copied().unwrap_or(0.0);
+    println!(
+        "=== User Clean Swipes ({total} total, {hard_total} hard/missed) ===\n  Overall: Top-1 {top1}/{total} ({:.2}%), Top-3 {top3}/{total} ({:.2}%), Top-8 {top8}/{total} ({:.2}%), InBeam {in_beam}/{total} ({:.2}%)\n  Hard:    Top-1 {hard_top1}/{hard_total} ({:.2}%), Top-3 {hard_top3}/{hard_total} ({:.2}%), Top-8 {hard_top8}/{hard_total} ({:.2}%), InBeam {hard_in_beam}/{hard_total} ({:.2}%)\n  Latency: median={med:.2}ms p95={p95:.2}ms",
+        100.0 * top1 as f64 / total.max(1) as f64,
+        100.0 * top3 as f64 / total.max(1) as f64,
+        100.0 * top8 as f64 / total.max(1) as f64,
+        100.0 * in_beam as f64 / total.max(1) as f64,
+        100.0 * hard_top1 as f64 / hard_total.max(1) as f64,
+        100.0 * hard_top3 as f64 / hard_total.max(1) as f64,
+        100.0 * hard_top8 as f64 / hard_total.max(1) as f64,
+        100.0 * hard_in_beam as f64 / hard_total.max(1) as f64,
+    );
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let mut cnn_path = PathBuf::from(
@@ -713,10 +859,12 @@ fn main() {
     );
     let mut swipe_path: Option<PathBuf> = None;
     let mut futo_dir = PathBuf::from("/Volumes/SSD/swipe-typing/futo");
+    let mut user_jsonl: Option<PathBuf> = None;
     let mut dev_limit = 5000usize;
     let mut test_limit = 0usize; // 0 = full 49,184 split
     let mut tune = false;
     let mut run_test = false;
+    let mut diagnose_user = false;
     let mut tune_json: Option<PathBuf> = None;
 
     while let Some(arg) = args.next() {
@@ -724,11 +872,13 @@ fn main() {
             "--cnn" => cnn_path = PathBuf::from(args.next().unwrap()),
             "--swipe" => swipe_path = Some(PathBuf::from(args.next().unwrap())),
             "--futo-dir" => futo_dir = PathBuf::from(args.next().unwrap()),
+            "--user-jsonl" => user_jsonl = Some(PathBuf::from(args.next().unwrap())),
             "--dev-limit" => dev_limit = args.next().unwrap().parse().unwrap(),
             "--test-limit" => test_limit = args.next().unwrap().parse().unwrap(),
             "--tune" => tune = true,
             "--tune-json" => tune_json = Some(PathBuf::from(args.next().unwrap())),
             "--test" => run_test = true,
+            "--diagnose-user" => diagnose_user = true,
             other => panic!("Unknown argument: {other}"),
         }
     }
@@ -743,7 +893,11 @@ fn main() {
     };
 
     let unit_centers = load_unit_centers(&futo_dir.join("swipe-5/layouts/qwerty.json"));
-    let dev_samples = load_samples(&futo_dir.join("dev.jsonl"), &unit_centers, dev_limit);
+    let dev_samples = if dev_limit > 0 {
+        load_samples(&futo_dir.join("dev.jsonl"), &unit_centers, dev_limit)
+    } else {
+        Vec::new()
+    };
     let cfg = if tune {
         let best = tune_on_dev(&dev_samples, &encoder, &mut lm);
         if let Some(ref out_path) = tune_json {
@@ -755,7 +909,12 @@ fn main() {
         SwipeDecodeConfig::default()
     };
 
-    eval_split("dev", &dev_samples, &encoder, &mut lm, &cfg);
+    if !dev_samples.is_empty() {
+        eval_split("dev", &dev_samples, &encoder, &mut lm, &cfg);
+    }
+    if let Some(ref up) = user_jsonl {
+        eval_user_jsonl(up, &encoder, &mut lm, &cfg, diagnose_user);
+    }
     check_multi_device_invariance(&encoder, &mut lm, &cfg);
 
     if run_test {

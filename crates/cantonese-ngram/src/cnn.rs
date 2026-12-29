@@ -20,6 +20,8 @@ pub struct EnglishSuggestions {
     pub candidates: Vec<EnglishSuggestion>, pub correction: Option<String>, pub known: bool,
     pub literal_score: Option<f32>,
     pub apostrophe_evidence: Vec<ApostropheEvidence>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision_features: Option<[f64; 9]>,
 }
 /// Eligible spellings, enumerated without inference.
 pub struct EnglishCandidatePool {
@@ -232,8 +234,13 @@ pub(crate) trait SharedCausalLm {
 
     fn shared_rank_english_candidates(&mut self, left: &str, pool: Option<EnglishCandidatePool>, limit: usize,
         touch: Option<&crate::touch::TouchScorer>) -> Result<EnglishSuggestions, String> {
+        self.shared_rank_english_candidates_with_right(left, None, pool, limit, touch)
+    }
+
+    fn shared_rank_english_candidates_with_right(&mut self, left: &str, right: Option<&str>, pool: Option<EnglishCandidatePool>, limit: usize,
+        touch: Option<&crate::touch::TouchScorer>) -> Result<EnglishSuggestions, String> {
         let Some(EnglishCandidatePool { input, original, pool, known, literal_ids, apostrophes, sub_table, has_touch }) = pool else {
-            return Ok(EnglishSuggestions { candidates: vec![], correction: None, known: false, literal_score: None, apostrophe_evidence: vec![] });
+            return Ok(EnglishSuggestions { candidates: vec![], correction: None, known: false, literal_score: None, apostrophe_evidence: vec![], revision_features: None });
         };
         let lex = self.lex_arc();
         let context = lex.context(left);
@@ -628,42 +635,160 @@ pub(crate) trait SharedCausalLm {
         // Sort by exact Bayes score (log P(w | left) - channel_cost + touch_adj) for autocorrection.
         scored.sort_by(|a, b| b.bayes_score.total_cmp(&a.bayes_score).then(a.sug.word.cmp(&b.sug.word)));
         let top_bayes_score = scored.first().map(|r| r.bayes_score);
-        let correction = scored.first().filter(|best| {
-            if cap1 && best.sug.edits >= 2 && !known {
-                return false;
-            }
-            let runner = scored.iter().find(|r| !r.sug.word.eq_ignore_ascii_case(&best.sug.word))
-                .map(|r| (r.bayes_score, r.sug.edits, r.sug.completed_chars, r.sug.word.as_str(), r.ch_cost));
-            // Exact Bayes posterior log-odds: s(w*) - logsumexp_{w != w*} s(w) over competing hypotheses.
-            let bayes_log_odds = runner.map(|(r_score, _, _, _, _)| {
-                let mut seen_other: Vec<&str> = Vec::new();
-                let max_other = r_score as f64;
-                let mut sum_exp = 0.0f64;
-                for r in &scored[1..] {
-                    if r.sug.word.eq_ignore_ascii_case(&best.sug.word)
-                        || r.sug.word.eq_ignore_ascii_case(&input)
-                    {
-                        continue;
-                    }
-                    if seen_other.iter().any(|w| w.eq_ignore_ascii_case(&r.sug.word)) {
-                        continue;
-                    }
-                    seen_other.push(&r.sug.word);
-                    sum_exp += ((r.bayes_score as f64) - max_other).exp();
-                    if seen_other.len() >= 64 {
-                        break;
-                    }
+        let compute_bayes_log_odds = |rows: &[ScoredCand]| -> Option<f64> {
+            let best = rows.first()?;
+            let r_score = rows.iter().find(|r| !r.sug.word.eq_ignore_ascii_case(&best.sug.word))?.bayes_score;
+            let mut seen_other: Vec<&str> = Vec::new();
+            let max_other = r_score as f64;
+            let mut sum_exp = 0.0f64;
+            for r in &rows[1..] {
+                if r.sug.word.eq_ignore_ascii_case(&best.sug.word)
+                    || r.sug.word.eq_ignore_ascii_case(&input)
+                {
+                    continue;
                 }
-                let lse = if sum_exp > 0.0 { max_other + sum_exp.ln() } else { max_other };
-                (best.bayes_score as f64) - lse
-            });
-            let best_ch = best.ch_cost;
-            let ch_margin = runner
-                .map(|(_, _, _, _, rch)| rch - best_ch)
-                .unwrap_or(20.0);
-            crate::cnn_spelling::accept(&input, known, &best.sug.word, best.sug.completed_chars,
-                best.bayes_score, best.sug.edits, runner, literal_score, mid_sentence_cap, best_ch, ch_margin, bayes_log_odds, has_touch)
-        }).map(|best| best.sug.word.clone());
+                if seen_other.iter().any(|w| w.eq_ignore_ascii_case(&r.sug.word)) {
+                    continue;
+                }
+                seen_other.push(&r.sug.word);
+                sum_exp += ((r.bayes_score as f64) - max_other).exp();
+                if seen_other.len() >= 64 {
+                    break;
+                }
+            }
+            let lse = if sum_exp > 0.0 { max_other + sum_exp.ln() } else { max_other };
+            Some((best.bayes_score as f64) - lse)
+        };
+        let mut revision_features: Option<[f64; 9]> = None;
+        let correction = if let Some(right_str) = right {
+            let mut right_words: Vec<String> = Vec::with_capacity(2);
+            for raw_tok in right_str.split_whitespace().take(2) {
+                let cleaned: String = raw_tok
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphabetic() || *c == '\'' || *c == '’')
+                    .collect();
+                if cleaned.is_empty() {
+                    break;
+                }
+                right_words.push(cleaned);
+                if raw_tok.ends_with(['.', '?', '!', ',', ';', ':']) {
+                    break;
+                }
+            }
+            let mut right_ids: Vec<usize> = Vec::new();
+            let mut valid_right = !right_words.is_empty();
+            for rw in &right_words {
+                let ids = lex.tokenize_with_units(rw).0;
+                if ids.is_empty() || ids.iter().any(|&id| id == 0) {
+                    valid_right = false;
+                    break;
+                }
+                right_ids.extend(ids);
+            }
+            if !valid_right {
+                return Ok(EnglishSuggestions { candidates: vec![], correction: None, known, literal_score, apostrophe_evidence: vec![], revision_features: None });
+            }
+            let score_right_from = |model: &mut Self, mut ctx: Vec<usize>| -> Result<f32, String> {
+                let mut lp = 0.0f32;
+                for &rid in &right_ids {
+                    lp += model.eval_log_probabilities(&ctx)?[rid];
+                    ctx.rotate_left(1);
+                    ctx[31] = rid;
+                }
+                Ok(lp)
+            };
+            let base_right_lp = score_right_from(self, context.clone())?;
+            let mut lit_pmi = 0.0f64;
+            if literal_score.is_some() {
+                let mut ctx = context.clone();
+                for &cid in &lex.tokenize_with_units(&original).0 {
+                    ctx.rotate_left(1);
+                    ctx[31] = cid;
+                }
+                lit_pmi = (score_right_from(self, ctx)? - base_right_lp) as f64;
+            }
+            let mut rescored: Vec<(ScoredCand, f64, f32)> = Vec::with_capacity(8);
+            for row in scored.iter() {
+                if row.sug.completed_chars > 0 || row.sug.word.contains(' ') {
+                    continue;
+                }
+                if rescored.iter().any(|(x, _, _)| x.sug.word.eq_ignore_ascii_case(&row.sug.word)) {
+                    continue;
+                }
+                let mut ctx = context.clone();
+                for &cid in &lex.tokenize_with_units(&row.sug.word).0 {
+                    ctx.rotate_left(1);
+                    ctx[31] = cid;
+                }
+                let pmi = (score_right_from(self, ctx)? - base_right_lp) as f64;
+                let left_bayes = row.bayes_score;
+                let mut updated = ScoredCand {
+                    sug: row.sug.clone(),
+                    bayes_score: row.bayes_score + pmi as f32,
+                    ch_cost: row.ch_cost,
+                };
+                updated.sug.score = updated.bayes_score;
+                rescored.push((updated, pmi, left_bayes));
+                if rescored.len() >= 8 {
+                    break;
+                }
+            }
+            rescored.sort_by(|a, b| b.0.bayes_score.total_cmp(&a.0.bayes_score).then(a.0.sug.word.cmp(&b.0.sug.word)));
+            if let Some((best, best_pmi, best_left_bayes)) = rescored.first() {
+                let runner_left = scored.iter().find(|r| !r.sug.word.eq_ignore_ascii_case(&best.sug.word))
+                    .map(|r| (r.bayes_score, r.sug.edits, r.sug.completed_chars, r.sug.word.as_str(), r.ch_cost));
+                let left_blo = compute_bayes_log_odds(&scored);
+                let left_ch_margin = runner_left.map(|(_, _, _, _, rch)| rch - best.ch_cost).unwrap_or(20.0);
+                let left_logit = crate::cnn_spelling::accept_logit(
+                    &input, known, &best.sug.word, best.sug.completed_chars,
+                    *best_left_bayes, best.sug.edits, runner_left, literal_score,
+                    mid_sentence_cap, best.ch_cost, left_ch_margin, left_blo, has_touch,
+                ).unwrap_or(-10.0);
+                let pmi_over_lit = if known { *best_pmi - lit_pmi } else { 0.0 };
+                let pmi_margin = rescored.get(1).map(|(_, rpmi, _)| *best_pmi - *rpmi).unwrap_or(*best_pmi);
+                let joint_rows: Vec<ScoredCand> = rescored.iter().map(|(r, _, _)| ScoredCand {
+                    sug: r.sug.clone(), bayes_score: r.bayes_score, ch_cost: r.ch_cost,
+                }).collect();
+                let joint_blo = compute_bayes_log_odds(&joint_rows).unwrap_or(20.0).clamp(-20.0, 20.0);
+                let joint_sol = literal_score
+                    .map(|ls| ((*best_left_bayes as f64) + best.ch_cost - (ls as f64)) + pmi_over_lit)
+                    .unwrap_or(0.0);
+                let typed_scowl = if crate::cnn_spelling::dictionary_contains(&input) { 1.0 } else { 0.0 };
+                let feats = [
+                    left_logit.clamp(-20.0, 20.0),
+                    if known { 1.0 } else { 0.0 },
+                    typed_scowl,
+                    right_words.len() as f64,
+                    best_pmi.clamp(-20.0, 20.0),
+                    pmi_over_lit.clamp(-20.0, 20.0),
+                    pmi_margin.clamp(-20.0, 20.0),
+                    joint_blo,
+                    joint_sol.clamp(-20.0, 20.0),
+                ];
+                revision_features = Some(feats);
+                let best_word = best.sug.word.clone();
+                let accepted = !(cap1 && best.sug.edits >= 2 && !known) && crate::cnn_spelling::accept_revision(feats);
+                scored = joint_rows;
+                if accepted { Some(best_word) } else { None }
+            } else {
+                None
+            }
+        } else {
+            scored.first().filter(|best| {
+                if cap1 && best.sug.edits >= 2 && !known {
+                    return false;
+                }
+                let runner = scored.iter().find(|r| !r.sug.word.eq_ignore_ascii_case(&best.sug.word))
+                    .map(|r| (r.bayes_score, r.sug.edits, r.sug.completed_chars, r.sug.word.as_str(), r.ch_cost));
+                let bayes_log_odds = compute_bayes_log_odds(&scored);
+                let best_ch = best.ch_cost;
+                let ch_margin = runner
+                    .map(|(_, _, _, _, rch)| rch - best_ch)
+                    .unwrap_or(20.0);
+                crate::cnn_spelling::accept(&input, known, &best.sug.word, best.sug.completed_chars,
+                    best.bayes_score, best.sug.edits, runner, literal_score, mid_sentence_cap, best_ch, ch_margin, bayes_log_odds, has_touch)
+            }).map(|best| best.sug.word.clone())
+        };
         // Preserve top prefix completions by LM probability alongside exact-Bayes ranking
         // so tap-to-complete stays accessible without letting completions crowd out typo repairs.
         let mut top_completions: Vec<(f32, EnglishSuggestion)> = scored
@@ -694,7 +819,7 @@ pub(crate) trait SharedCausalLm {
             if let Some(index) = ranked.iter().position(|r| &r.word == word) { ranked[..=index].rotate_right(1); }
         }
         let case_restoration = correction.as_ref().is_some_and(|w| w.eq_ignore_ascii_case(&original));
-        let channel = if restored.is_none() && !case_restoration && original.replace('’', "'").eq_ignore_ascii_case(&input) {
+        let channel = if right.is_none() && restored.is_none() && !case_restoration && original.replace('’', "'").eq_ignore_ascii_case(&input) {
             lex.channel.correction_with_sub(left, &input, &logp, &sub_table, has_touch)?
         } else { None };
         let channel = channel.map(|mut w| {
@@ -746,10 +871,14 @@ pub(crate) trait SharedCausalLm {
             }
             result
         };
-        let mut correction = restored.or(channel).or(correction).map(|word| surface(&word));
+        let mut correction = if right.is_some() {
+            correction.map(|word| surface(&word))
+        } else {
+            restored.or(channel).or(correction).map(|word| surface(&word))
+        };
         let literal_is_competitive = literal_score.is_some_and(|score|
             top_bayes_score.is_none_or(|best| score >= best));
-        if correction.is_none() && known && (cap1 || sentence_start || literal_is_competitive) {
+        if right.is_none() && correction.is_none() && known && (cap1 || sentence_start || literal_is_competitive) {
             let cased = surface(&input);
             if cased != original && cased.eq_ignore_ascii_case(&original) {
                 correction = Some(cased);
@@ -778,7 +907,7 @@ pub(crate) trait SharedCausalLm {
                 ranked.truncate(limit);
             }
         }
-        Ok(EnglishSuggestions { candidates: ranked, correction, known, literal_score, apostrophe_evidence })
+        Ok(EnglishSuggestions { candidates: ranked, correction, known, literal_score, apostrophe_evidence, revision_features })
     }
 
     fn shared_swipe_suggestions(

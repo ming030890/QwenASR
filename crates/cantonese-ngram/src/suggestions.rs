@@ -42,7 +42,7 @@ pub fn preview_with_touch(
 }
 
 fn empty_english() -> crate::cnn::EnglishSuggestions {
-    crate::cnn::EnglishSuggestions { candidates:vec![],correction:None,known:false,literal_score:None,apostrophe_evidence:vec![] }
+    crate::cnn::EnglishSuggestions { candidates:vec![],correction:None,known:false,literal_score:None,apostrophe_evidence:vec![],revision_features:None }
 }
 
 pub fn compose(
@@ -87,6 +87,7 @@ pub fn compose_with_touch(
                 known: false,
                 literal_score: None,
                 apostrophe_evidence: vec![],
+                revision_features: None,
             },
             evidence: None,
             code_length: 0,

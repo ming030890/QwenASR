@@ -18,6 +18,10 @@ fn default_ctx_gain_max() -> f32 {
     8.0
 }
 
+fn default_beam_length_bonus() -> f32 {
+    3.50
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct SwipeDecodeConfig {
     pub beam_size: usize,
@@ -27,6 +31,8 @@ pub struct SwipeDecodeConfig {
     pub unigram_weight: f32,
     pub context_weight: f32,
     pub length_bonus: f32,
+    #[serde(default = "default_beam_length_bonus")]
+    pub beam_length_bonus: f32,
     #[serde(default = "default_ctx_gain_min")]
     pub ctx_gain_min: f32,
     #[serde(default = "default_ctx_gain_max")]
@@ -36,13 +42,14 @@ pub struct SwipeDecodeConfig {
 impl Default for SwipeDecodeConfig {
     fn default() -> Self {
         Self {
-            beam_size: 48,
-            start_weight: 0.5000,
-            end_weight: 0.3800,
-            lookahead_weight: 0.2400,
-            unigram_weight: 0.5000,
-            context_weight: 0.9000,
-            length_bonus: 0.4700,
+            beam_size: 128,
+            start_weight: 0.5500,
+            end_weight: 0.1000,
+            lookahead_weight: 0.2000,
+            unigram_weight: 0.6000,
+            context_weight: 0.9800,
+            length_bonus: 3.2000,
+            beam_length_bonus: 3.5000,
             ctx_gain_min: -6.00,
             ctx_gain_max: 8.00,
         }
@@ -643,7 +650,6 @@ pub(crate) struct SwipeWordEntry {
     pub text: String,
     pub log_unigram: f32,
     pub cnn_ids: Vec<usize>,
-    pub cnn_prior: Option<f32>,
 }
 
 struct TrieNode {
@@ -672,7 +678,6 @@ pub(crate) struct SwipeLexicon {
     edges: Vec<TrieEdge>,
     words: Vec<SwipeWordEntry>,
     english_ids: Vec<usize>,
-    english_log_mass: f32,
 }
 
 impl SwipeLexicon {
@@ -723,7 +728,8 @@ impl SwipeLexicon {
                     None
                 };
 
-                if freq.is_none() && prior.is_none() {
+                let is_verified = (flags & 0x01) != 0 || (flags & 0x08) != 0;
+                if !is_verified || (freq.is_none() && prior.is_none()) {
                     continue;
                 }
                 let Ok(word) = std::str::from_utf8(&buf) else {
@@ -757,7 +763,6 @@ impl SwipeLexicon {
                     text: word.to_owned(),
                     log_unigram: log_uni,
                     cnn_ids,
-                    cnn_prior: prior,
                 });
             }
         }
@@ -782,7 +787,6 @@ impl SwipeLexicon {
                 text: word.clone(),
                 log_unigram: -15.5,
                 cnn_ids: ids.clone(),
-                cnn_prior: None,
             });
         }
 
@@ -867,7 +871,6 @@ impl SwipeLexicon {
             edges,
             words,
             english_ids: english_ids.to_vec(),
-            english_log_mass: meta.english_log_mass as f32,
         }
     }
 
@@ -904,7 +907,6 @@ impl SwipeLexicon {
             pnb: f32,
         }
 
-        let best_start = start_logp.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let mut beam = vec![BeamState {
             node: 0,
             pb: 0.0,
@@ -935,9 +937,6 @@ impl SwipeLexicon {
                 // 2. Transition along outgoing trie edges
                 for edge in self.children(u) {
                     let c = edge.letter as usize;
-                    if u == 0 && start_logp[c] < best_start - 8.5 {
-                        continue;
-                    }
                     let mut trans = if u != 0 && edge.letter == self.nodes[u].letter {
                         // Standard CTC requires blank between identical adjacent characters
                         st.pb + lp[c]
@@ -956,12 +955,16 @@ impl SwipeLexicon {
 
             beam.clear();
             beam.extend(next_map.iter().map(|(&node, &(pb, pnb))| BeamState { node, pb, pnb }));
-            if beam.len() > cfg.beam_size {
+            if t + 1 < NUM_FRAMES && beam.len() > cfg.beam_size {
                 beam.select_nth_unstable_by(cfg.beam_size, |a, b| {
+                    let na = &self.nodes[a.node as usize];
+                    let nb = &self.nodes[b.node as usize];
                     let sa = logaddexp(a.pb, a.pnb)
-                        + cfg.lookahead_weight * self.nodes[a.node as usize].max_subtree_logp;
+                        + cfg.lookahead_weight * na.max_subtree_logp
+                        + cfg.beam_length_bonus * (na.depth as f32);
                     let sb = logaddexp(b.pb, b.pnb)
-                        + cfg.lookahead_weight * self.nodes[b.node as usize].max_subtree_logp;
+                        + cfg.lookahead_weight * nb.max_subtree_logp
+                        + cfg.beam_length_bonus * (nb.depth as f32);
                     sb.total_cmp(&sa)
                 });
                 beam.truncate(cfg.beam_size);
@@ -998,27 +1001,34 @@ impl SwipeLexicon {
                 + cfg.length_bonus * (node_info.depth as f32);
 
             for w in self.node_words(u) {
-                let mut ctx_gain = 0.0f32;
-                if !cnn_logp.is_empty() && !w.cnn_ids.is_empty() {
-                    let max_w = w
-                        .cnn_ids
-                        .iter()
-                        .map(|&i| cnn_logp[i])
-                        .fold(f32::NEG_INFINITY, f32::max);
-                    let log_pw = max_w
-                        + w.cnn_ids
+                // Proper normalized mixture distribution over all verified words:
+                //   P_LM(w | left, EN) = (1 - alpha) * P_uni(w) + alpha * P_cnn(w | left, EN)
+                // For OOV words (cnn_ids empty), P_cnn = 0 so P_LM = (1 - alpha) * P_uni(w),
+                // preventing rare/junk OOV words from ever getting a free bonus over real KBLM03 words.
+                let lm_score = if !cnn_logp.is_empty() && cfg.context_weight > 0.0 {
+                    let alpha = cfg.context_weight.clamp(0.0, 0.995);
+                    let log_uni_term = (1.0 - alpha).ln() + w.log_unigram;
+                    let log_mix = if !w.cnn_ids.is_empty() {
+                        let max_w = w
+                            .cnn_ids
                             .iter()
-                            .map(|&i| (cnn_logp[i] - max_w).exp())
-                            .sum::<f32>()
-                            .ln();
-                    if let Some(prior) = w.cnn_prior {
-                        ctx_gain = (log_pw - eng_mass) - (prior - self.english_log_mass);
+                            .map(|&i| cnn_logp[i])
+                            .fold(f32::NEG_INFINITY, f32::max);
+                        let log_pw = max_w
+                            + w.cnn_ids
+                                .iter()
+                                .map(|&i| (cnn_logp[i] - max_w).exp())
+                                .sum::<f32>()
+                                .ln();
+                        let log_pw_en = log_pw - eng_mass;
+                        logaddexp(log_uni_term, alpha.ln() + log_pw_en)
                     } else {
-                        ctx_gain = (log_pw - eng_mass) - w.log_unigram;
-                    }
-                    ctx_gain = ctx_gain.clamp(cfg.ctx_gain_min, cfg.ctx_gain_max);
-                }
-                let lm_score = cfg.unigram_weight * w.log_unigram + cfg.context_weight * ctx_gain;
+                        log_uni_term
+                    };
+                    cfg.unigram_weight * log_mix
+                } else {
+                    cfg.unigram_weight * w.log_unigram
+                };
                 let surface = format_swipe_surface(
                     &w.text,
                     &w.cnn_ids,
@@ -1188,6 +1198,83 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn verified_lexicon_and_normalized_mixture_prevent_oov_inversion() {
+        let spellings = vec![
+            ("android".to_owned(), vec![0usize]),
+            ("noodle".to_owned(), vec![1usize]),
+            ("spain".to_owned(), vec![2usize]),
+        ];
+        let english_ids = vec![0usize, 1, 2];
+        let lex = SwipeLexicon::new(&spellings, &english_ids);
+
+        // Verified words must be present; unverified web-crawl noise must be excluded.
+        let has_word = |target: &str| lex.words.iter().any(|w| w.text == target);
+        assert!(has_word("android"));
+        assert!(has_word("noodle"));
+        assert!(has_word("spain"));
+        assert!(has_word("swipe"));
+        assert!(!has_word("abdie"));
+        assert!(!has_word("localist"));
+
+        // Construct a CTC posterior that strongly emits "noodle" vs rare OOV "noddle" with equal
+        // acoustic support, and a CNN context that gives "noodle" non-zero mass while "noddle" is OOV.
+        // Even if the context assigns "noodle" a small probability (e.g., 1e-4), the normalized
+        // mixture must never give rare OOV "noddle" a higher LM score than "noodle".
+        let mut ctc_logp = [-20.0f32; NUM_FRAMES * NUM_CTC_CLASSES];
+        for t in 0..NUM_FRAMES {
+            ctc_logp[t * NUM_CTC_CLASSES + BLANK_IDX] = -0.05;
+        }
+        // Emit n (0), o (4), o/d (8), d (12), l (16), e (20) with ties on frame 8
+        let set_frame = |buf: &mut [f32; NUM_FRAMES * NUM_CTC_CLASSES], t: usize, chars: &[u8]| {
+            buf[t * NUM_CTC_CLASSES + BLANK_IDX] = -3.0;
+            for &ch in chars {
+                buf[t * NUM_CTC_CLASSES + (ch - b'a') as usize] = -0.7;
+            }
+        };
+        set_frame(&mut ctc_logp, 1, &[b'n']);
+        set_frame(&mut ctc_logp, 5, &[b'o']);
+        set_frame(&mut ctc_logp, 9, &[b'o', b'd']);
+        set_frame(&mut ctc_logp, 13, &[b'd']);
+        set_frame(&mut ctc_logp, 17, &[b'l']);
+        set_frame(&mut ctc_logp, 21, &[b'e']);
+
+        let mut start_logp = [-10.0f32; 26];
+        // Give 'n' a shifted start_logp of -10.0 vs best -0.1 (would be pruned by old -8.5 cutoff!)
+        start_logp[(b'm' - b'a') as usize] = -0.1;
+        start_logp[(b'n' - b'a') as usize] = -10.0;
+        let mut end_logp = [-10.0f32; 26];
+        end_logp[(b'e' - b'a') as usize] = -0.1;
+
+        let cnn_logp = vec![-0.1f32, -9.2, -2.5]; // android=0.90, noodle=1e-4, spain=0.08
+        let tokens = vec!["android".to_owned(), "noodle".to_owned(), "spain".to_owned()];
+        let mid_ok = vec![true, true, true];
+        let cfg = SwipeDecodeConfig::default();
+
+        let cands = lex.decode(
+            &ctc_logp,
+            &start_logp,
+            &end_logp,
+            &cfg,
+            &cnn_logp,
+            &tokens,
+            &mid_ok,
+            false,
+            false,
+            false,
+            10,
+        );
+        let noodle = cands.iter().find(|c| c.word == "noodle").expect("noodle must survive shifted start");
+        if let Some(noddle) = cands.iter().find(|c| c.word == "noddle") {
+            assert!(
+                noodle.lm_score > noddle.lm_score,
+                "KBLM03 'noodle' ({}) must have higher LM score than rare OOV 'noddle' ({})",
+                noodle.lm_score,
+                noddle.lm_score
+            );
         }
     }
 }

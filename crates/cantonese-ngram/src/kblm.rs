@@ -1166,6 +1166,19 @@ impl KblmLanguageModel {
         let pool = self.generate_english_candidates_with_touch(typed, geometry, points)?;
         self.rank_english_candidates(left, pool, limit, touch)
     }
+    pub fn reconsider_english_with_coords(
+        &mut self,
+        left: &str,
+        typed: &str,
+        right: &str,
+        limit: usize,
+        geometry: &[f32],
+        points: &[f32],
+        touch: Option<&crate::touch::TouchScorer>,
+    ) -> Result<EnglishSuggestions, String> {
+        let pool = self.generate_english_candidates_with_touch(typed, geometry, points)?;
+        SharedCausalLm::shared_rank_english_candidates_with_right(self, left, Some(right), pool, limit, touch)
+    }
     pub fn generate_english_candidates(&self, typed: &str) -> Result<Option<EnglishCandidatePool>, String> {
         SharedCausalLm::shared_generate_english_candidates(self, typed)
     }

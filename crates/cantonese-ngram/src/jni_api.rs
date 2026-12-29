@@ -191,6 +191,28 @@ pub extern "system" fn Java_com_madeinhk_cantonesevoicekeyboard_english_SharedLm
     }
 }
 
+/// Exact-Bayes previous-word reconsideration using calibrated 9-feature right-context acceptance.
+#[no_mangle]
+pub extern "system" fn Java_com_madeinhk_cantonesevoicekeyboard_english_SharedLmEnglishEngine_nativeReconsider(
+    mut env:JNIEnv,_class:JClass,handle:jlong,left:JString,typed:JString,right:JString,centers:JFloatArray,points:JFloatArray,
+) -> jstring {
+    let result=(||->Result<String,String> {
+        let left:String=env.get_string(&left).map_err(|e|e.to_string())?.into();
+        let typed:String=env.get_string(&typed).map_err(|e|e.to_string())?.into();
+        let right:String=env.get_string(&right).map_err(|e|e.to_string())?.into();
+        let centers_buf=read_opt_float_array(&env,&centers)?;
+        let points_buf=read_opt_float_array(&env,&points)?;
+        let engine=engines().lock().map_err(|_|"Registry poisoned")?.get(&handle).cloned().ok_or("Closed shared engine")?;
+        let mut engine=engine.english.lock().map_err(|_|"Shared engine poisoned")?;
+        let model=engine.neural.as_mut().ok_or("Shared model missing")?;
+        serde_json::to_string(&model.reconsider_english_with_coords(&left,&typed,&right,8,&centers_buf,&points_buf,None)?).map_err(|e|e.to_string())
+    })();
+    match result {
+        Ok(json)=>env.new_string(json).map(|s|s.into_raw()).unwrap_or(std::ptr::null_mut()),
+        Err(error)=>{let _=env.throw_new("java/lang/IllegalStateException",error);std::ptr::null_mut()}
+    }
+}
+
 /// Screen-invariant English swipe decoding fused with the shared CNN language model.
 /// `shift_mode`: 0 = Lower (auto-cap on), 1 = Shifted, 2 = CapsLock, 3 = Lower (auto-cap off).
 #[no_mangle]
