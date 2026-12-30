@@ -546,6 +546,66 @@ pub extern "system" fn Java_com_madeinhk_cantonesevoicekeyboard_quick_NativeQuic
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_madeinhk_cantonesevoicekeyboard_quick_NativeQuickEngine_nativeRegisterTableFd(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    table_id: jint,
+    fd: jint,
+    offset: jlong,
+    length: jlong,
+    meta_json: JString,
+) -> jni::sys::jboolean {
+    let result = (|| -> Result<(), String> {
+        if table_id <= 0 {
+            return Err("Table ID must be positive".into());
+        }
+        if fd < 0 || offset < 0 || length <= 0 {
+            return Err("Invalid table file descriptor range".into());
+        }
+        let meta_str: String = env.get_string(&meta_json).map_err(|e| e.to_string())?.into();
+        let meta: CodeTableMeta = if meta_str.trim().is_empty() {
+            CodeTableMeta::default()
+        } else {
+            serde_json::from_str(&meta_str).map_err(|e| format!("Invalid table metadata JSON: {e}"))?
+        };
+        #[cfg(unix)]
+        let table = CodeTable::Generic(GenericCodeTable::from_fd(
+            fd,
+            offset as u64,
+            length as usize,
+            meta,
+        )?);
+        #[cfg(not(unix))]
+        let table: CodeTable = return Err("mmap FD registration is only supported on Unix".into());
+        let engine = engines()
+            .lock()
+            .map_err(|_| "Registry poisoned")?
+            .get(&handle)
+            .cloned()
+            .ok_or("Closed Quick engine")?;
+        engine
+            .quick
+            .lock()
+            .map_err(|_| "Quick engine poisoned")?
+            .register_table(table_id as u32, table.clone());
+        engine
+            .preview
+            .lock()
+            .map_err(|_| "Preview engine poisoned")?
+            .register_table(table_id as u32, table);
+        Ok(())
+    })();
+    match result {
+        Ok(()) => 1,
+        Err(error) => {
+            let _ = env.throw_new("java/lang/IllegalArgumentException", error);
+            0
+        }
+    }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_madeinhk_cantonesevoicekeyboard_quick_NativeQuickEngine_nativeDestroy(
     _env: JNIEnv,
     _class: JClass,

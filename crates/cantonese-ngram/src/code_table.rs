@@ -1,12 +1,19 @@
 //! Generic code-table abstraction for pluggable table-based input methods
 //! (Quick 3/5, Cangjie 3/5, Stroke 筆畫, Jyutping, Pinyin, etc.).
+//!
+//! Supports zero-copy `CTBL` v2 (fixed-width sorted offset index + UTF-8 pool, directly
+//! `mmap`-able from uncompressed Android APK assets via `AssetManager.openFd`) as well as
+//! legacy `CTBL` v1 and UTF-8 TSV for authoring/tests.
 
 use crate::quick::QuickDictionary;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 const CTBL_MAGIC: &[u8; 4] = b"CTBL";
-const CTBL_VERSION: u32 = 1;
+const CTBL_VERSION_V1: u32 = 1;
+const CTBL_VERSION_V2: u32 = 2;
+const V2_HEADER_SIZE: usize = 16;
+const V2_INDEX_ENTRY_SIZE: usize = 16;
 
 fn default_max_code_len() -> usize {
     5
@@ -122,32 +129,267 @@ impl CodeTableMeta {
     }
 }
 
+#[cfg(unix)]
+mod unix_mmap {
+    use std::ffi::c_void;
+
+    const PROT_READ: i32 = 1;
+    const MAP_PRIVATE: i32 = 2;
+
+    #[cfg(target_os = "macos")]
+    const SC_PAGESIZE: i32 = 29;
+    #[cfg(not(target_os = "macos"))]
+    const SC_PAGESIZE: i32 = 30;
+
+    extern "C" {
+        fn mmap(
+            addr: *mut c_void,
+            len: usize,
+            prot: i32,
+            flags: i32,
+            fd: i32,
+            offset: i64,
+        ) -> *mut c_void;
+        fn munmap(addr: *mut c_void, len: usize) -> i32;
+        fn sysconf(name: i32) -> isize;
+    }
+
+    pub struct MmapSlice {
+        base: *mut c_void,
+        map_len: usize,
+        delta: usize,
+        len: usize,
+    }
+
+    // Read-only MAP_PRIVATE mapping is immutable and safe to share across threads.
+    unsafe impl Send for MmapSlice {}
+    unsafe impl Sync for MmapSlice {}
+
+    impl std::fmt::Debug for MmapSlice {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("MmapSlice")
+                .field("len", &self.len)
+                .field("map_len", &self.map_len)
+                .finish()
+        }
+    }
+
+    impl MmapSlice {
+        pub fn map_fd(fd: i32, offset: u64, len: usize) -> Result<Self, String> {
+            if len == 0 {
+                return Err("Cannot mmap empty code table".into());
+            }
+            let page_size = unsafe { sysconf(SC_PAGESIZE) };
+            let page = if page_size > 0 { page_size as u64 } else { 4096 };
+            let aligned_offset = offset & !(page - 1);
+            let delta = (offset - aligned_offset) as usize;
+            let map_len = len
+                .checked_add(delta)
+                .ok_or_else(|| "mmap length overflow".to_owned())?;
+            let aligned_i64 = i64::try_from(aligned_offset)
+                .map_err(|_| "mmap offset exceeds i64".to_owned())?;
+            let base = unsafe {
+                mmap(
+                    std::ptr::null_mut(),
+                    map_len,
+                    PROT_READ,
+                    MAP_PRIVATE,
+                    fd,
+                    aligned_i64,
+                )
+            };
+            if base == (!0usize as *mut c_void) {
+                return Err(format!(
+                    "mmap failed for fd={fd} offset={offset} len={len}: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            Ok(Self {
+                base,
+                map_len,
+                delta,
+                len,
+            })
+        }
+
+        pub fn as_slice(&self) -> &[u8] {
+            unsafe {
+                let ptr = (self.base as *const u8).add(self.delta);
+                std::slice::from_raw_parts(ptr, self.len)
+            }
+        }
+    }
+
+    impl Drop for MmapSlice {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = munmap(self.base, self.map_len);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum TableStorage {
+    Owned(Arc<[u8]>),
+    #[cfg(unix)]
+    Mmap(Arc<unix_mmap::MmapSlice>),
+}
+
+impl TableStorage {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            TableStorage::Owned(b) => b.as_ref(),
+            #[cfg(unix)]
+            TableStorage::Mmap(m) => m.as_slice(),
+        }
+    }
+}
+
+/// Zero-copy `CTBL` v2 reader operating directly on an `mmap`'d or owned byte slice.
+#[derive(Debug, Clone)]
+struct MappedCtblV2 {
+    storage: TableStorage,
+    entry_count: usize,
+    pool_offset: usize,
+}
+
+impl MappedCtblV2 {
+    fn from_storage(storage: TableStorage) -> Result<Self, String> {
+        let bytes = storage.as_slice();
+        if bytes.len() < V2_HEADER_SIZE || &bytes[0..4] != CTBL_MAGIC {
+            return Err("Invalid CTBL v2 header".into());
+        }
+        let version = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
+        if version != CTBL_VERSION_V2 {
+            return Err(format!("Expected CTBL v2, got v{version}"));
+        }
+        let entry_count = u32::from_be_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        let pool_offset = u32::from_be_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        let expected_pool = V2_HEADER_SIZE
+            .checked_add(
+                entry_count
+                    .checked_mul(V2_INDEX_ENTRY_SIZE)
+                    .ok_or_else(|| "CTBL v2 index size overflow".to_owned())?,
+            )
+            .ok_or_else(|| "CTBL v2 header overflow".to_owned())?;
+        if pool_offset != expected_pool || pool_offset > bytes.len() {
+            return Err("Invalid CTBL v2 pool offset".into());
+        }
+        Ok(Self {
+            storage,
+            entry_count,
+            pool_offset,
+        })
+    }
+
+    #[inline]
+    fn entry_offsets(&self, idx: usize) -> (usize, usize, usize, usize) {
+        let bytes = self.storage.as_slice();
+        let off = V2_HEADER_SIZE + idx * V2_INDEX_ENTRY_SIZE;
+        let code_off = u32::from_be_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
+        let code_len = u32::from_be_bytes(bytes[off + 4..off + 8].try_into().unwrap()) as usize;
+        let val_off = u32::from_be_bytes(bytes[off + 8..off + 12].try_into().unwrap()) as usize;
+        let val_len = u32::from_be_bytes(bytes[off + 12..off + 16].try_into().unwrap()) as usize;
+        (code_off, code_len, val_off, val_len)
+    }
+
+    #[inline]
+    fn code_at(&self, idx: usize) -> &str {
+        let bytes = self.storage.as_slice();
+        let (code_off, code_len, _, _) = self.entry_offsets(idx);
+        let start = self.pool_offset.saturating_add(code_off);
+        let end = start.saturating_add(code_len).min(bytes.len());
+        if start >= end {
+            return "";
+        }
+        std::str::from_utf8(&bytes[start..end]).unwrap_or("")
+    }
+
+    #[inline]
+    fn values_str_at(&self, idx: usize) -> &str {
+        let bytes = self.storage.as_slice();
+        let (_, _, val_off, val_len) = self.entry_offsets(idx);
+        let start = self.pool_offset.saturating_add(val_off);
+        let end = start.saturating_add(val_len).min(bytes.len());
+        if start >= end {
+            return "";
+        }
+        std::str::from_utf8(&bytes[start..end]).unwrap_or("")
+    }
+
+    fn partition_point(&self, code: &str) -> usize {
+        let mut lo = 0usize;
+        let mut hi = self.entry_count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.code_at(mid) < code {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    fn binary_search(&self, code: &str) -> Option<usize> {
+        let idx = self.partition_point(code);
+        if idx < self.entry_count && self.code_at(idx) == code {
+            Some(idx)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct TableEntry {
     code: String,
     candidates: Vec<String>,
 }
 
+#[derive(Debug, Clone)]
+enum TableData {
+    Heap(Arc<Vec<TableEntry>>),
+    Mapped(MappedCtblV2),
+}
+
 /// Sorted prefix-searchable code table supporting arbitrary ASCII alphabets,
-/// multi-character candidates, prefix matching, and single-key wildcards.
+/// multi-character candidates, prefix matching, single-key wildcards, and zero-copy `mmap`.
 #[derive(Debug, Clone)]
 pub struct GenericCodeTable {
     pub meta: CodeTableMeta,
     allowed_mask: [u64; 2],
     wildcard: Option<u8>,
-    entries: Arc<Vec<TableEntry>>,
+    data: TableData,
 }
 
 impl GenericCodeTable {
-    /// Parse either the compact `CTBL` v1 binary format or a UTF-8 TSV table.
+    /// Parse `CTBL` v2 (zero-copy), `CTBL` v1, or a UTF-8 TSV table.
     pub fn from_bytes(bytes: &[u8], meta: CodeTableMeta) -> Result<Self, String> {
-        if bytes.starts_with(CTBL_MAGIC) {
-            Self::from_ctbl_bytes(bytes, meta)
-        } else {
-            let text = std::str::from_utf8(bytes)
-                .map_err(|e| format!("Code table is neither CTBL binary nor valid UTF-8 TSV: {e}"))?;
-            Self::from_tsv(text, meta)
+        if bytes.starts_with(CTBL_MAGIC) && bytes.len() >= 8 {
+            let version = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
+            return match version {
+                CTBL_VERSION_V2 => {
+                    let mapped = MappedCtblV2::from_storage(TableStorage::Owned(bytes.into()))?;
+                    Ok(Self::from_data(TableData::Mapped(mapped), meta))
+                }
+                CTBL_VERSION_V1 => Self::from_ctbl_v1_bytes(bytes, meta),
+                _ => Err(format!("Unsupported CTBL version: {version}")),
+            };
         }
+        let text = std::str::from_utf8(bytes)
+            .map_err(|e| format!("Code table is neither CTBL binary nor valid UTF-8 TSV: {e}"))?;
+        Self::from_tsv(text, meta)
+    }
+
+    /// Zero-copy `mmap` a `CTBL` v2 file range directly from an open Unix/Android file descriptor.
+    /// Does not fault in unused pages; the mapping remains valid after the caller closes `fd`.
+    #[cfg(unix)]
+    pub fn from_fd(fd: i32, offset: u64, len: usize, meta: CodeTableMeta) -> Result<Self, String> {
+        let mmap = unix_mmap::MmapSlice::map_fd(fd, offset, len)?;
+        let mapped = MappedCtblV2::from_storage(TableStorage::Mmap(Arc::new(mmap)))?;
+        Ok(Self::from_data(TableData::Mapped(mapped), meta))
     }
 
     /// Parse UTF-8 TSV lines of `code\tcandidate` (or `code\tcand1 cand2 ...`).
@@ -182,17 +424,13 @@ impl GenericCodeTable {
             .filter(|(_, v)| !v.is_empty())
             .map(|(code, candidates)| TableEntry { code, candidates })
             .collect();
-        Ok(Self::from_entries(entries, meta))
+        Ok(Self::from_data(TableData::Heap(Arc::new(entries)), meta))
     }
 
-    /// Parse compact `CTBL` v1 binary format.
-    pub fn from_ctbl_bytes(bytes: &[u8], meta: CodeTableMeta) -> Result<Self, String> {
+    /// Parse legacy `CTBL` v1 binary format.
+    fn from_ctbl_v1_bytes(bytes: &[u8], meta: CodeTableMeta) -> Result<Self, String> {
         if bytes.len() < 12 || &bytes[0..4] != CTBL_MAGIC {
             return Err("Invalid CTBL header".into());
-        }
-        let version = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
-        if version != CTBL_VERSION {
-            return Err(format!("Unsupported CTBL version: {version}"));
         }
         let count = u32::from_be_bytes(bytes[8..12].try_into().unwrap()) as usize;
         let mut pos = 12usize;
@@ -232,35 +470,53 @@ impl GenericCodeTable {
             }
         }
         entries.sort_by(|a, b| a.code.cmp(&b.code));
-        Ok(Self::from_entries(entries, meta))
+        Ok(Self::from_data(TableData::Heap(Arc::new(entries)), meta))
     }
 
-    /// Serialize this table into the compact `CTBL` v1 binary format.
+    /// Serialize this table into the zero-copy `CTBL` v2 binary format.
     pub fn to_ctbl_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::new();
+        let mut index = Vec::new();
+        let mut pool = Vec::new();
+        let count: usize = match &self.data {
+            TableData::Heap(entries) => {
+                for entry in entries.iter() {
+                    let code_off = pool.len() as u32;
+                    let code_bytes = entry.code.as_bytes();
+                    pool.extend_from_slice(code_bytes);
+                    let val_off = pool.len() as u32;
+                    let joined = entry.candidates.join("\0");
+                    let val_bytes = joined.as_bytes();
+                    pool.extend_from_slice(val_bytes);
+                    index.extend_from_slice(&code_off.to_be_bytes());
+                    index.extend_from_slice(&(code_bytes.len() as u32).to_be_bytes());
+                    index.extend_from_slice(&val_off.to_be_bytes());
+                    index.extend_from_slice(&(val_bytes.len() as u32).to_be_bytes());
+                }
+                entries.len()
+            }
+            TableData::Mapped(m) => {
+                return m.storage.as_slice().to_vec();
+            }
+        };
+        let pool_offset = (V2_HEADER_SIZE + index.len()) as u32;
+        let mut out = Vec::with_capacity(V2_HEADER_SIZE + index.len() + pool.len());
         out.extend_from_slice(CTBL_MAGIC);
-        out.extend_from_slice(&CTBL_VERSION.to_be_bytes());
-        out.extend_from_slice(&(self.entries.len() as u32).to_be_bytes());
-        for entry in self.entries.iter() {
-            let code_bytes = entry.code.as_bytes();
-            let joined = entry.candidates.join("\0");
-            let val_bytes = joined.as_bytes();
-            out.extend_from_slice(&(code_bytes.len() as u16).to_be_bytes());
-            out.extend_from_slice(code_bytes);
-            out.extend_from_slice(&(val_bytes.len() as u32).to_be_bytes());
-            out.extend_from_slice(val_bytes);
-        }
+        out.extend_from_slice(&CTBL_VERSION_V2.to_be_bytes());
+        out.extend_from_slice(&(count as u32).to_be_bytes());
+        out.extend_from_slice(&pool_offset.to_be_bytes());
+        out.extend_from_slice(&index);
+        out.extend_from_slice(&pool);
         out
     }
 
-    fn from_entries(entries: Vec<TableEntry>, meta: CodeTableMeta) -> Self {
+    fn from_data(data: TableData, meta: CodeTableMeta) -> Self {
         let allowed_mask = meta.allowed_ascii_mask();
         let wildcard = meta.wildcard_byte();
         Self {
             meta,
             allowed_mask,
             wildcard,
-            entries: Arc::new(entries),
+            data,
         }
     }
 
@@ -286,10 +542,23 @@ impl GenericCodeTable {
         Some(out)
     }
 
-    pub fn exact(&self, code: &str) -> &[String] {
-        match self.entries.binary_search_by(|e| e.code.as_str().cmp(code)) {
-            Ok(idx) => self.entries[idx].candidates.as_slice(),
-            Err(_) => &[],
+    pub fn exact_vec(&self, code: &str) -> Vec<String> {
+        match &self.data {
+            TableData::Heap(entries) => {
+                match entries.binary_search_by(|e| e.code.as_str().cmp(code)) {
+                    Ok(idx) => entries[idx].candidates.clone(),
+                    Err(_) => Vec::new(),
+                }
+            }
+            TableData::Mapped(m) => match m.binary_search(code) {
+                Some(idx) => m
+                    .values_str_at(idx)
+                    .split('\0')
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+                None => Vec::new(),
+            },
         }
     }
 
@@ -307,27 +576,51 @@ impl GenericCodeTable {
         }
         let mut results = Vec::new();
         let mut seen = HashSet::new();
-        for cand in self.exact(&code) {
+        for cand in self.exact_vec(&code) {
             if seen.insert(cand.clone()) {
-                results.push(cand.clone());
+                results.push(cand);
             }
         }
         if !self.meta.prefix_match || results.len() >= limit {
             return results;
         }
-        let start = self.entries.partition_point(|e| e.code.as_str() < code.as_str());
-        for entry in &self.entries[start..] {
-            if !entry.code.starts_with(code.as_str()) {
-                break;
+        match &self.data {
+            TableData::Heap(entries) => {
+                let start = entries.partition_point(|e| e.code.as_str() < code.as_str());
+                for entry in &entries[start..] {
+                    if !entry.code.starts_with(code.as_str()) {
+                        break;
+                    }
+                    if entry.code == code {
+                        continue;
+                    }
+                    for cand in &entry.candidates {
+                        if seen.insert(cand.clone()) {
+                            results.push(cand.clone());
+                            if results.len() >= limit {
+                                return results;
+                            }
+                        }
+                    }
+                }
             }
-            if entry.code == code {
-                continue;
-            }
-            for cand in &entry.candidates {
-                if seen.insert(cand.clone()) {
-                    results.push(cand.clone());
-                    if results.len() >= limit {
-                        return results;
+            TableData::Mapped(m) => {
+                let start = m.partition_point(code.as_str());
+                for idx in start..m.entry_count {
+                    let entry_code = m.code_at(idx);
+                    if !entry_code.starts_with(code.as_str()) {
+                        break;
+                    }
+                    if entry_code == code {
+                        continue;
+                    }
+                    for cand in m.values_str_at(idx).split('\0').filter(|s| !s.is_empty()) {
+                        if seen.insert(cand.to_owned()) {
+                            results.push(cand.to_owned());
+                            if results.len() >= limit {
+                                return results;
+                            }
+                        }
                     }
                 }
             }
@@ -337,40 +630,36 @@ impl GenericCodeTable {
 
     fn lookup_wildcard(&self, pattern: &str, wildcard: u8, limit: usize) -> Vec<String> {
         let pat = pattern.as_bytes();
-        // Narrow search range using any non-wildcard prefix before the first wildcard.
         let fixed_prefix_len = pat.iter().take_while(|&&b| b != wildcard).count();
         let fixed_prefix = &pattern[..fixed_prefix_len];
-        let start = if fixed_prefix.is_empty() {
-            0
-        } else {
-            self.entries.partition_point(|e| e.code.as_str() < fixed_prefix)
-        };
         let mut exact_len = Vec::new();
         let mut longer = Vec::new();
         let mut seen_exact = HashSet::new();
         let mut seen_longer = HashSet::new();
-        for entry in &self.entries[start..] {
-            if !fixed_prefix.is_empty() && !entry.code.starts_with(fixed_prefix) {
-                break;
-            }
-            let eb = entry.code.as_bytes();
+
+        let mut visit = |entry_code: &str, candidates: &mut dyn Iterator<Item = &str>| -> bool {
+            let eb = entry_code.as_bytes();
             if eb.len() < pat.len() || (!self.meta.prefix_match && eb.len() != pat.len()) {
-                continue;
+                return false;
             }
-            if pat.iter().zip(eb.iter()).all(|(&p, &c)| p == wildcard || p == c) {
+            if pat
+                .iter()
+                .zip(eb.iter())
+                .all(|(&p, &c)| p == wildcard || p == c)
+            {
                 if eb.len() == pat.len() {
-                    for cand in &entry.candidates {
-                        if seen_exact.insert(cand.clone()) {
-                            exact_len.push(cand.clone());
+                    for cand in candidates {
+                        if seen_exact.insert(cand.to_owned()) {
+                            exact_len.push(cand.to_owned());
                             if exact_len.len() >= limit {
-                                return exact_len;
+                                return true;
                             }
                         }
                     }
                 } else if longer.len() < limit {
-                    for cand in &entry.candidates {
-                        if !seen_exact.contains(cand) && seen_longer.insert(cand.clone()) {
-                            longer.push(cand.clone());
+                    for cand in candidates {
+                        if !seen_exact.contains(cand) && seen_longer.insert(cand.to_owned()) {
+                            longer.push(cand.to_owned());
                             if longer.len() >= limit {
                                 break;
                             }
@@ -378,7 +667,45 @@ impl GenericCodeTable {
                     }
                 }
             }
+            false
+        };
+
+        match &self.data {
+            TableData::Heap(entries) => {
+                let start = if fixed_prefix.is_empty() {
+                    0
+                } else {
+                    entries.partition_point(|e| e.code.as_str() < fixed_prefix)
+                };
+                for entry in &entries[start..] {
+                    if !fixed_prefix.is_empty() && !entry.code.starts_with(fixed_prefix) {
+                        break;
+                    }
+                    let mut iter = entry.candidates.iter().map(String::as_str);
+                    if visit(entry.code.as_str(), &mut iter) {
+                        return exact_len;
+                    }
+                }
+            }
+            TableData::Mapped(m) => {
+                let start = if fixed_prefix.is_empty() {
+                    0
+                } else {
+                    m.partition_point(fixed_prefix)
+                };
+                for idx in start..m.entry_count {
+                    let entry_code = m.code_at(idx);
+                    if !fixed_prefix.is_empty() && !entry_code.starts_with(fixed_prefix) {
+                        break;
+                    }
+                    let mut iter = m.values_str_at(idx).split('\0').filter(|s| !s.is_empty());
+                    if visit(entry_code, &mut iter) {
+                        return exact_len;
+                    }
+                }
+            }
         }
+
         for cand in longer {
             if exact_len.len() >= limit {
                 break;
@@ -419,7 +746,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cangjie_tsv_and_ctbl_roundtrip_and_prefix_matching() {
+    fn cangjie_tsv_and_ctbl_v2_roundtrip_and_prefix_matching() {
         let tsv = "\
 # Cangjie sample
 a\t日
@@ -431,15 +758,57 @@ oi\t代 付
 ";
         let table = GenericCodeTable::from_tsv(tsv, CodeTableMeta::cangjie()).unwrap();
         let bytes = table.to_ctbl_bytes();
+        assert_eq!(&bytes[0..4], b"CTBL");
+        assert_eq!(u32::from_be_bytes(bytes[4..8].try_into().unwrap()), 2);
         let reloaded = GenericCodeTable::from_bytes(&bytes, CodeTableMeta::cangjie()).unwrap();
 
-        assert_eq!(reloaded.exact("a"), &["日"]);
-        assert_eq!(reloaded.exact("oi"), &["代", "付"]);
-        // Exact match first, then prefix matches in sorted code order
+        assert_eq!(reloaded.exact_vec("a"), vec!["日"]);
+        assert_eq!(reloaded.exact_vec("oi"), vec!["代", "付"]);
         assert_eq!(reloaded.lookup("a"), vec!["日", "昌", "晶", "明"]);
         assert_eq!(reloaded.lookup("AA"), vec!["昌", "晶"]);
         assert_eq!(reloaded.lookup("aaa"), vec!["晶"]);
         assert!(reloaded.lookup("123").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mmap_from_fd_handles_non_page_aligned_apk_asset_offset() {
+        use std::io::Write;
+        use std::os::unix::io::AsRawFd;
+
+        let tsv = "1\t一\n12\t十 干\n121\t王 土\n13\t大\n";
+        let ctbl = GenericCodeTable::from_tsv(tsv, CodeTableMeta::stroke())
+            .unwrap()
+            .to_ctbl_bytes();
+
+        let path = std::env::temp_dir().join(format!(
+            "ctbl_v2_mmap_test_{}.bin",
+            std::process::id()
+        ));
+        let leading_pad = 137usize; // Intentionally non-page-aligned like an APK entry
+        {
+            let mut file = std::fs::File::create(&path).unwrap();
+            file.write_all(&vec![0xAAu8; leading_pad]).unwrap();
+            file.write_all(&ctbl).unwrap();
+            file.write_all(&[0xBBu8; 31]).unwrap();
+        }
+        let table = {
+            let file = std::fs::File::open(&path).unwrap();
+            GenericCodeTable::from_fd(
+                file.as_raw_fd(),
+                leading_pad as u64,
+                ctbl.len(),
+                CodeTableMeta::stroke(),
+            )
+            .unwrap()
+            // `file` closes here; mmap must remain valid!
+        };
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(table.exact_vec("12"), vec!["十", "干"]);
+        assert_eq!(table.lookup("12"), vec!["十", "干", "王", "土"]);
+        assert_eq!(table.lookup("1*"), vec!["十", "干", "大", "王", "土"]);
+        assert_eq!(table.lookup("1*1"), vec!["王", "土"]);
     }
 
     #[test]
@@ -453,7 +822,6 @@ oi\t代 付
 ";
         let table = GenericCodeTable::from_tsv(tsv, CodeTableMeta::stroke()).unwrap();
         assert_eq!(table.lookup("12"), vec!["十", "干", "王", "土"]);
-        // Wildcard matches any stroke in position 2: exact length 2 first, then longer prefixes
         assert_eq!(table.lookup("1*"), vec!["十", "干", "大", "厂", "王", "土", "太"]);
         assert_eq!(table.lookup("1*1"), vec!["王", "土"]);
         assert!(table.lookup("abc").is_empty());
@@ -466,9 +834,14 @@ oi\t代 付
         crowded.push_str("12\t十\n");
         let mut meta = CodeTableMeta::stroke();
         meta.max_prefix_candidates = 5;
-        let crowded_table = GenericCodeTable::from_tsv(&crowded, meta).unwrap();
+        let crowded_table = GenericCodeTable::from_tsv(&crowded, meta.clone()).unwrap();
         let found = crowded_table.lookup("1*");
         assert_eq!(found.first().map(String::as_str), Some("十"));
+
+        // Same check on zero-copy CTBL v2
+        let v2_bytes = crowded_table.to_ctbl_bytes();
+        let crowded_v2 = GenericCodeTable::from_bytes(&v2_bytes, meta).unwrap();
+        assert_eq!(crowded_v2.lookup("1*").first().map(String::as_str), Some("十"));
     }
 
     #[test]

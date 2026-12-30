@@ -213,7 +213,7 @@ impl QuickEngine {
         let exact: Vec<String> = if table.meta.wildcard_char.is_some_and(|wc| norm.contains(wc)) {
             Vec::new()
         } else {
-            table.exact(&norm).to_vec()
+            table.exact_vec(&norm)
         };
         let all = table.lookup(&norm);
         let exact_set: HashSet<&str> = exact.iter().map(String::as_str).collect();
