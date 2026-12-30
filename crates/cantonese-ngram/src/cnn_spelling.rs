@@ -34,6 +34,11 @@ pub fn margin_cap() -> f64 {
     policy().margin_cap
 }
 
+/// Minimum candidate length eligible for autocorrection from the compiled policy.
+pub fn minimum_candidate_length() -> usize {
+    policy().minimum_candidate_length
+}
+
 /// 2-layer FFN acceptance policy trained on real and synthetic typo data with
 /// learned edit costs, length interactions, dictionary evidence, mid-sentence
 /// capitalization, and character-channel edit cost.
@@ -267,7 +272,7 @@ pub fn dictionary_contains(word: &str) -> bool {
             pos += 8;
         }
         match buf[..len].cmp(target) {
-            std::cmp::Ordering::Equal => return (flags & 0x01) != 0,
+            std::cmp::Ordering::Equal => return (flags & 0x11) != 0,
             std::cmp::Ordering::Greater => return false,
             std::cmp::Ordering::Less => {}
         }

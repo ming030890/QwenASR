@@ -1,0 +1,9 @@
+{
+  "schema": "english-oov-policy-v1",
+  "oov_threshold": 0.96,
+  "fit_metadata": {
+    "source": "build/acceptance-refit-2026-10-21/cases.jsonl (selection split, 7137 cases)",
+    "selection_f05_baseline": 0.85314,
+    "selection_f05_fitted": 0.86446
+  }
+}

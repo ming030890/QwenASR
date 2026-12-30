@@ -10,15 +10,23 @@ struct Channel {
     insertion: Vec<Vec<f64>>, transposition: Vec<Vec<f64>>,
 }
 #[derive(Deserialize)]
-struct Metadata { english_log_mass: f64, total_frequency: f64 }
+struct Metadata {
+    english_log_mass: f64,
+    total_frequency: f64,
+}
+#[derive(Deserialize)]
+struct OovPolicy {
+    oov_threshold: f64,
+}
 #[derive(Deserialize)]
 struct Policy { beta:f64, tau:f64, unknown_floor:f64, cutoff:f64 }
-struct Word { text:String, log_frequency:f64, ids:Vec<usize>, prior:Option<f64> }
+struct Word { text:String, log_frequency:f64, log_unigram:f32, ids:Vec<usize>, prior:Option<f64>, verified:bool }
 type Proposals = Arc<Vec<(usize,f64)>>;
 pub(crate) struct Decoder {
     words:Vec<Word>, index:crate::spelling_index::SpellingIndex,
     neural:HashMap<String,(Vec<usize>,f64)>, english_ids:Vec<usize>,
     channel:Channel, metadata:Metadata, policy:Policy,
+    log_in_vocab_scale: f32,
     char_probs: [[f64; 26]; 26],
     ins_f32: [[f32; 29]; 29],
     min_del_f32: [f32; 29],
@@ -86,6 +94,8 @@ fn logsum(values:impl Iterator<Item=f64>)->f64 {
 }
 impl Decoder {
     pub fn new(spellings:&[(String,Vec<usize>)], english_ids:&[usize])->Self {
+        let metadata: Metadata = serde_json::from_str(include_str!("english_channel_data/metadata.json")).unwrap();
+        let log_total = metadata.total_frequency.ln();
         let bin = crate::ENGLISH_UNIFIED_BIN;
         let total_words = u32::from_le_bytes([bin[0], bin[1], bin[2], bin[3]]) as usize;
         let num_blocks = u32::from_le_bytes([bin[4], bin[5], bin[6], bin[7]]) as usize;
@@ -121,22 +131,54 @@ impl Decoder {
                 } else {
                     None
                 };
+                let is_verified = (flags & 0x01) != 0 || (flags & 0x08) != 0;
                 if freq.is_some() || prior.is_some() {
                     let word = String::from_utf8(buf.clone()).unwrap();
                     if let Some(p) = prior {
                         priors.insert(word.clone(), p);
                     }
                     if let Some(f) = freq {
-                        raw_lexicon.push((word, f, prior));
+                        raw_lexicon.push((word, f, prior, is_verified));
                     }
                 }
             }
         }
         let neural:HashMap<_,_>=spellings.iter().filter_map(|(w,ids)|priors.get(w).map(|p|(w.clone(),(ids.clone(),*p)))).collect();
-        let words:Vec<_>=raw_lexicon.into_iter().map(|(text, f, prior)| {
-            let ids = neural.get(&text).map(|v| v.0.clone()).unwrap_or_default();
-            Word { text, log_frequency: f.ln(), ids, prior }
+        let all_spellings: HashMap<&str, &[usize]> = spellings.iter().map(|(w, ids)| (w.as_str(), ids.as_slice())).collect();
+        let mut seen = std::collections::HashSet::with_capacity(raw_lexicon.len() + 256);
+        let mut oov_freq_sum = 0.0f64;
+        let mut words:Vec<_>=raw_lexicon.into_iter().map(|(text, f, prior, is_verified)| {
+            let ids = all_spellings.get(text.as_str()).map(|s| s.to_vec()).unwrap_or_default();
+            let verified = is_verified || !ids.is_empty();
+            if verified && ids.is_empty() {
+                oov_freq_sum += f;
+            }
+            let log_frequency = f.ln();
+            let log_unigram = (log_frequency - log_total) as f32;
+            seen.insert(text.clone());
+            Word { text, log_frequency, log_unigram, ids, prior, verified }
         }).collect();
+        let z_oov = (oov_freq_sum / metadata.total_frequency).clamp(0.0, 0.5);
+        let log_in_vocab_scale = (1.0 - z_oov).ln() as f32;
+        let mut added_extra = false;
+        for (word, ids) in spellings {
+            if !seen.contains(word.as_str()) {
+                let prior = priors.get(word).copied();
+                let log_unigram = prior.map(|p| (p - metadata.english_log_mass) as f32).unwrap_or(-15.5);
+                words.push(Word {
+                    text: word.clone(),
+                    log_frequency: 0.0,
+                    log_unigram,
+                    ids: ids.clone(),
+                    prior,
+                    verified: true,
+                });
+                added_extra = true;
+            }
+        }
+        if added_extra {
+            words.sort_by(|a, b| a.text.cmp(&b.text));
+        }
         let index=crate::spelling_index::SpellingIndex::new(words.iter().map(|w|w.text.as_str()));
         let channel: Channel = serde_json::from_str(include_str!("english_channel_data/channel.json")).unwrap();
         let mut char_probs = [[0.0f64; 26]; 26];
@@ -165,8 +207,9 @@ impl Decoder {
         }
         Self {words,index,neural,english_ids:english_ids.to_vec(),
             channel,
-            metadata:serde_json::from_str(include_str!("english_channel_data/metadata.json")).unwrap(),
+            metadata,
             policy:serde_json::from_str(include_str!("english_channel_data/policy.json")).unwrap(),
+            log_in_vocab_scale,
             char_probs, ins_f32, min_del_f32, trans_f32,
             cache:Mutex::new(VecDeque::new())}
     }
@@ -251,6 +294,47 @@ impl Decoder {
             max_edits,
             completions,
         )
+    }
+    /// Returns true if `word` appears in the 169k corpus lexicon (verified or attested frequency).
+    pub fn contains(&self, word: &str) -> bool {
+        self.words.binary_search_by(|w| w.text.as_str().cmp(word)).is_ok()
+    }
+    /// Exact log(1 - Z_OOV) normalization factor for in-vocabulary KBLM03 words,
+    /// where Z_OOV = sum_{w in SCOWL \ KBLM03} P_uni(w) is computed directly from corpus frequencies.
+    pub fn log_in_vocab_scale(&self) -> f32 {
+        self.log_in_vocab_scale
+    }
+    /// Fitted probability threshold on `accept_logit` for Tier-2 verified SCOWL OOV repairs.
+    pub fn oov_threshold(&self) -> f64 {
+        static POLICY_THR: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+        *POLICY_THR.get_or_init(|| {
+            if let Some(env) = std::env::var("KBLM_OOV_THR")
+                .ok()
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|&t| (0.0..=1.0).contains(&t))
+            {
+                return env;
+            }
+            let p: OovPolicy = serde_json::from_str(include_str!("english_oov_policy.json"))
+                .expect("Invalid embedded english_oov_policy.json");
+            p.oov_threshold
+        })
+    }
+    /// Unified verified spelling candidates from the 121k SCOWL + KBLM03 trie.
+    pub fn unified_weighted_matches(
+        &self,
+        input: &str,
+        sub_table: &[[f32; 29]],
+        has_touch: bool,
+    ) -> Result<Vec<(&str, &[usize], f32, u8)>, String> {
+        let mut out = Vec::new();
+        for (idx, edits) in self.weighted_matches(&self.index, input, sub_table, has_touch, false)? {
+            let w = &self.words[idx];
+            if w.verified {
+                out.push((w.text.as_str(), w.ids.as_slice(), w.log_unigram, edits));
+            }
+        }
+        Ok(out)
     }
     pub fn space_deletion_cost(&self) -> f64 {
         self.channel.deletion[28][0]

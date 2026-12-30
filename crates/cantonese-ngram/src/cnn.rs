@@ -635,14 +635,18 @@ pub(crate) trait SharedCausalLm {
         // Sort by exact Bayes score (log P(w | left) - channel_cost + touch_adj) for autocorrection.
         scored.sort_by(|a, b| b.bayes_score.total_cmp(&a.bayes_score).then(a.sug.word.cmp(&b.sug.word)));
         let top_bayes_score = scored.first().map(|r| r.bayes_score);
+        let min_cand_len = crate::cnn_spelling::minimum_candidate_length();
         let compute_bayes_log_odds = |rows: &[ScoredCand]| -> Option<f64> {
             let best = rows.first()?;
-            let r_score = rows.iter().find(|r| !r.sug.word.eq_ignore_ascii_case(&best.sug.word))?.bayes_score;
+            let r_score = rows.iter().find(|r| {
+                r.sug.word.len() >= min_cand_len && !r.sug.word.eq_ignore_ascii_case(&best.sug.word)
+            })?.bayes_score;
             let mut seen_other: Vec<&str> = Vec::new();
             let max_other = r_score as f64;
             let mut sum_exp = 0.0f64;
             for r in &rows[1..] {
-                if r.sug.word.eq_ignore_ascii_case(&best.sug.word)
+                if r.sug.word.len() < min_cand_len
+                    || r.sug.word.eq_ignore_ascii_case(&best.sug.word)
                     || r.sug.word.eq_ignore_ascii_case(&input)
                 {
                     continue;
@@ -778,7 +782,9 @@ pub(crate) trait SharedCausalLm {
                 if cap1 && best.sug.edits >= 2 && !known {
                     return false;
                 }
-                let runner = scored.iter().find(|r| !r.sug.word.eq_ignore_ascii_case(&best.sug.word))
+                let runner = scored.iter().find(|r| {
+                    r.sug.word.len() >= min_cand_len && !r.sug.word.eq_ignore_ascii_case(&best.sug.word)
+                })
                     .map(|r| (r.bayes_score, r.sug.edits, r.sug.completed_chars, r.sug.word.as_str(), r.ch_cost));
                 let bayes_log_odds = compute_bayes_log_odds(&scored);
                 let best_ch = best.ch_cost;
@@ -876,6 +882,86 @@ pub(crate) trait SharedCausalLm {
         } else {
             restored.or(channel).or(correction).map(|word| surface(&word))
         };
+        // Exact disjoint open-vocabulary Bayes fallback for verified SCOWL OOV words
+        // (e.g. emulator, decoder, hallucination, negligible, sucks) when KBLM03 has no
+        // accepted repair and the typed token is not itself a verified dictionary word.
+        if right.is_none()
+            && correction.is_none()
+            && !known
+            && !crate::cnn_spelling::dictionary_contains(&input)
+            && !lex.channel.contains(&input)
+            && !(cap1 && !sentence_start)
+        {
+            let log_in_vocab_scale = lex.channel.log_in_vocab_scale();
+            let mut oov_rows: Vec<(ScoredCand, bool)> = Vec::new();
+            for (word, ids, log_uni, edits) in lex.channel.unified_weighted_matches(&input, &sub_table, has_touch)? {
+                if word == input.as_str() {
+                    continue;
+                }
+                let completion = word.starts_with(&input);
+                let completed_chars = if completion { word.len() - input.len() } else { 0 };
+                let eff_edits = if completion { 0 } else { edits };
+                let ch_cost = lex.channel.edit_cost_with_sub(&input, word, &sub_table);
+                let (raw_lm, is_oov) = if !ids.is_empty() {
+                    let id = ids.iter().copied().max_by(|&a, &b| logp[a].total_cmp(&logp[b]).then(b.cmp(&a))).unwrap();
+                    (log_in_vocab_scale + logp[id] - eng_log_mass, false)
+                } else {
+                    (log_uni, true)
+                };
+                let bayes_score = raw_lm - (ch_cost as f32);
+                let mut w_str = word.to_owned();
+                if should_cap {
+                    if let Some(first) = w_str.chars().next() {
+                        if first.is_ascii_lowercase() {
+                            w_str[..1].make_ascii_uppercase();
+                        }
+                    }
+                }
+                oov_rows.push((
+                    ScoredCand {
+                        sug: EnglishSuggestion {
+                            word: w_str,
+                            score: bayes_score,
+                            edits: eff_edits,
+                            completed_chars,
+                        },
+                        bayes_score,
+                        ch_cost,
+                    },
+                    is_oov,
+                ));
+            }
+            oov_rows.sort_by(|a, b| b.0.bayes_score.total_cmp(&a.0.bayes_score).then(a.0.sug.word.cmp(&b.0.sug.word)));
+            if let Some((best, is_oov)) = oov_rows.first() {
+                // Exact Bayes argmax over single words ∪ Tier-1 multi-word splits:
+                // an OOV word can only win if it beats the best Tier-1 hypothesis (including splits).
+                if *is_oov && top_bayes_score.is_none_or(|t1| best.bayes_score > t1 + log_in_vocab_scale) {
+                    let only_rows: Vec<ScoredCand> = oov_rows.iter().map(|(r, _)| ScoredCand {
+                        sug: r.sug.clone(),
+                        bayes_score: r.bayes_score,
+                        ch_cost: r.ch_cost,
+                    }).collect();
+                    let runner = only_rows.iter().find(|r| {
+                        r.sug.word.len() >= min_cand_len && !r.sug.word.eq_ignore_ascii_case(&best.sug.word)
+                    }).map(|r| (r.bayes_score, r.sug.edits, r.sug.completed_chars, r.sug.word.as_str(), r.ch_cost));
+                    let blo = compute_bayes_log_odds(&only_rows);
+                    let ch_margin = runner.map(|(_, _, _, _, rch)| rch - best.ch_cost).unwrap_or(20.0);
+                    let oov_thr = lex.channel.oov_threshold();
+                    let accepted = !(cap1 && best.sug.edits >= 2)
+                        && crate::cnn_spelling::accept_logit(
+                            &input, false, &best.sug.word, best.sug.completed_chars,
+                            best.bayes_score, best.sug.edits, runner, None,
+                            mid_sentence_cap, best.ch_cost, ch_margin, blo, has_touch,
+                        ).is_some_and(|logit| 1.0 / (1.0 + (-logit).exp()) >= oov_thr);
+                    if !ranked.iter().any(|r| r.word.eq_ignore_ascii_case(&best.sug.word)) {
+                        ranked.insert(0, best.sug.clone());
+                    }
+                    if accepted {
+                        correction = Some(best.sug.word.clone());
+                    }
+                }
+            }
+        }
         let literal_is_competitive = literal_score.is_some_and(|score|
             top_bayes_score.is_none_or(|best| score >= best));
         if right.is_none() && correction.is_none() && known && (cap1 || sentence_start || literal_is_competitive) {
