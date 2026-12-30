@@ -132,14 +132,18 @@ fn finish(engine: &mut QuickEngine, version: u32, code: &str, left: &str, right:
     pool.extend(words.clone());
     let mut seen = std::collections::HashSet::new();
     pool.retain(|s| seen.insert(s.clone()));
-    let display = if version == 0 || code.len() == 2 || !english_enabled {
-        // Complete two-letter codes and Chinese-only requests retain rank_lattice order directly.
+    let is_complete_single_code =
+        engine.table_complete_code_len(version) == Some(code.len());
+    let max_code_len = engine.table_max_code_len(version);
+    let display = if version == 0 || is_complete_single_code || !english_enabled {
+        // Complete single-character codes (e.g. 2-letter Quick) and Chinese-only requests
+        // retain rank_lattice order directly.
         pool
     } else if chinese.is_empty() {
-        let order = crate::quick::rank_mixed(&mut engine.lm, left, right, &pool, code)?;
+        let order = crate::quick::rank_mixed_with_max_code_len(&mut engine.lm, left, right, &pool, code, max_code_len)?;
         order.into_iter().map(|i| pool[i].clone()).collect()
     } else {
-        let head_len = if code.len() > 2 {
+        let head_len = if engine.is_quick_fixed(version) && code.len() > 2 {
             chinese.iter().take_while(|s| s.chars().count() > 1).count().clamp(1, 16)
         } else {
             chinese.len().min(16)
@@ -151,7 +155,7 @@ fn finish(engine: &mut QuickEngine, version: u32, code: &str, left: &str, right:
                 mixed_pool.push(w);
             }
         }
-        let order = crate::quick::rank_mixed(&mut engine.lm, left, right, &mixed_pool, code)?;
+        let order = crate::quick::rank_mixed_with_max_code_len(&mut engine.lm, left, right, &mixed_pool, code, max_code_len)?;
         let mut ranked = Vec::with_capacity(pool.len());
         let mut next_chinese = 0;
         for i in order {

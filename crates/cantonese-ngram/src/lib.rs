@@ -1,4 +1,5 @@
 //! Unified Cantonese handwriting, Quick input, swipe, and KBLM03 ranking engine.
+pub mod code_table;
 pub mod counts;
 pub mod cnn;
 pub mod kblm;

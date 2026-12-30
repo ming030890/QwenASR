@@ -1,6 +1,7 @@
 //! Quick (速成)3/5 dictionary lookup and shared LM ranking; no Android dependency.
+use crate::code_table::{CodeTable, GenericCodeTable};
 use crate::hybrid::{HybridLanguageModel, Mode};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Maximum relative log-probability deficit allowed for a candidate compared to the best
 /// candidate of the same character count before being pruned as very low probability.
@@ -146,45 +147,139 @@ impl QuickDictionary {
 pub struct QuickCandidateLattice {
     version: u32,
     code: String,
-    dictionary: QuickDictionary,
-    transitions: Vec<Vec<(usize, usize)>>, // end position -> (start, dictionary index)
+    kind: LatticeKind,
+}
+enum LatticeKind {
+    Quick {
+        dictionary: QuickDictionary,
+        transitions: Vec<Vec<(usize, usize)>>, // end position -> (start, dictionary index)
+    },
+    Generic {
+        exact: Vec<String>,
+        prefix: Vec<String>,
+    },
 }
 impl QuickCandidateLattice {
     fn source(&self, start: usize, end: usize) -> &[String] {
-        self.transitions[end].iter().find(|(s, _)| *s == start)
-            .map(|(_, index)| self.dictionary.codes[*index].as_slice()).unwrap_or(&[])
+        match &self.kind {
+            LatticeKind::Quick { dictionary, transitions } => transitions[end]
+                .iter()
+                .find(|(s, _)| *s == start)
+                .map(|(_, index)| dictionary.codes[*index].as_slice())
+                .unwrap_or(&[]),
+            LatticeKind::Generic { exact, .. } => exact.as_slice(),
+        }
     }
 }
 
 pub struct QuickEngine {
-    three: QuickDictionary,
-    five: QuickDictionary,
+    tables: HashMap<u32, CodeTable>,
     pub lm: HybridLanguageModel,
     cache: Option<PhraseCache>,
     distribution_cache: Option<(Vec<usize>, Vec<f32>)>,
 }
 impl QuickEngine {
+    pub fn register_table(&mut self, id: u32, table: CodeTable) {
+        self.tables.insert(id, table);
+        if self.cache.as_ref().is_some_and(|c| c.version == id) {
+            self.cache = None;
+        }
+    }
+
+    pub fn has_table(&self, id: u32) -> bool {
+        self.tables.contains_key(&id)
+    }
+
+    pub fn table_complete_code_len(&self, id: u32) -> Option<usize> {
+        self.tables.get(&id).and_then(CodeTable::complete_code_len)
+    }
+
+    pub fn is_quick_fixed(&self, id: u32) -> bool {
+        matches!(self.tables.get(&id), Some(CodeTable::QuickFixed(_)))
+    }
+
+    pub fn table_max_code_len(&self, id: u32) -> usize {
+        self.tables.get(&id).map(|t| t.meta().max_code_len).unwrap_or(2)
+    }
+
+    fn generate_generic_lattice(version: u32, table: &GenericCodeTable, raw_code: &str) -> QuickCandidateLattice {
+        let Some(norm) = table.normalize(raw_code) else {
+            return QuickCandidateLattice {
+                version,
+                code: raw_code.to_owned(),
+                kind: LatticeKind::Generic { exact: Vec::new(), prefix: Vec::new() },
+            };
+        };
+        let exact: Vec<String> = if table.meta.wildcard_char.is_some_and(|wc| norm.contains(wc)) {
+            Vec::new()
+        } else {
+            table.exact(&norm).to_vec()
+        };
+        let all = table.lookup(&norm);
+        let exact_set: HashSet<&str> = exact.iter().map(String::as_str).collect();
+        let prefix: Vec<String> = all
+            .into_iter()
+            .filter(|c| !exact_set.contains(c.as_str()))
+            .collect();
+        QuickCandidateLattice {
+            version,
+            code: norm,
+            kind: LatticeKind::Generic { exact, prefix },
+        }
+    }
+
     pub fn generate_lattice(&self, version: u32, code: &str) -> Result<QuickCandidateLattice, String> {
-        let dictionary = match version { 3 => self.three.clone(), 5 => self.five.clone(), _ => return Err("Unknown Quick version".into()) };
-        let code = code.to_ascii_lowercase();
-        let valid = code.bytes().all(|b| b.is_ascii_lowercase());
-        let mut transitions = vec![vec![]; code.len()+1];
-        if valid {
-            for end in 1..=code.len() {
-                crate::suggestion_request::check()?;
-                for size in 1..=2.min(end) {
-                    if end == 2 && size == 1 && code.len() <= 2 { continue; }
-                    let start = end-size;
-                    let index = QuickDictionary::code_index(&code[start..end]).unwrap();
-                    if !dictionary.codes[index].is_empty() { transitions[end].push((start,index)); }
+        let table = self
+            .tables
+            .get(&version)
+            .ok_or_else(|| format!("Unknown code table: {version}"))?;
+        match table {
+            CodeTable::Generic(generic) => Ok(Self::generate_generic_lattice(version, generic, code)),
+            CodeTable::QuickFixed(dictionary) => {
+                let dictionary = dictionary.clone();
+                let code = code.to_ascii_lowercase();
+                let valid = code.bytes().all(|b| b.is_ascii_lowercase());
+                let mut transitions = vec![vec![]; code.len() + 1];
+                if valid {
+                    for end in 1..=code.len() {
+                        crate::suggestion_request::check()?;
+                        for size in 1..=2.min(end) {
+                            if end == 2 && size == 1 && code.len() <= 2 {
+                                continue;
+                            }
+                            let start = end - size;
+                            let index = QuickDictionary::code_index(&code[start..end]).unwrap();
+                            if !dictionary.codes[index].is_empty() {
+                                transitions[end].push((start, index));
+                            }
+                        }
+                    }
                 }
+                Ok(QuickCandidateLattice {
+                    version,
+                    code,
+                    kind: LatticeKind::Quick { dictionary, transitions },
+                })
             }
         }
-        Ok(QuickCandidateLattice { version, code, dictionary, transitions })
+    }
+
+    fn rank_generic_lattice(&mut self, exact: &[String], prefix: &[String], left: &str, right: &str)
+        -> Result<Vec<String>, String>
+    {
+        let mut ranked = self.rank_characters(exact, left, right)?;
+        if !prefix.is_empty() {
+            let ranked_prefix = self.rank_characters(prefix, left, right)?;
+            ranked.extend(ranked_prefix);
+        }
+        Ok(ranked)
     }
 
     pub fn rank_preview_lattice(&mut self, lattice: &QuickCandidateLattice, left: &str, right: &str)
         -> Result<Vec<String>, String> {
+        if let LatticeKind::Generic { exact, prefix } = &lattice.kind {
+            return self.rank_generic_lattice(exact, prefix, left, right);
+        }
         let code = &lattice.code;
         if code.len() <= 2 { return self.rank_characters(lattice.source(0,code.len()),left,right); }
         if !code.bytes().all(|c| c.is_ascii_alphabetic()) { return Ok(vec![]); }
@@ -215,6 +310,9 @@ impl QuickEngine {
     pub fn preview_candidates(&mut self, version: u32, code: &str, left: &str, right: &str)
         -> Result<Vec<String>, String> {
         let lattice = self.generate_lattice(version, code)?;
+        if let LatticeKind::Generic { exact, prefix } = &lattice.kind {
+            return self.rank_generic_lattice(exact, prefix, left, right);
+        }
         if code.len() > 2 { return Ok(vec![]); }
         self.rank_characters(lattice.source(0,code.len()),left,right)
     }
@@ -245,9 +343,11 @@ impl QuickEngine {
     }
 
     pub fn new(three: QuickDictionary, five: QuickDictionary, lm: HybridLanguageModel) -> Self {
+        let mut tables = HashMap::new();
+        tables.insert(3, CodeTable::QuickFixed(three));
+        tables.insert(5, CodeTable::QuickFixed(five));
         Self {
-            three,
-            five,
+            tables,
             lm,
             cache: None,
             distribution_cache: None,
@@ -276,8 +376,17 @@ impl QuickEngine {
     }
 
     pub fn rank_lattice(&mut self, lattice: &QuickCandidateLattice, left: &str, right: &str, joined: bool) -> Result<Vec<String>,String> {
+        if let LatticeKind::Generic { exact, prefix } = &lattice.kind {
+            let mut ranked = self.rank_generic_lattice(exact, prefix, left, right)?;
+            if !joined {
+                ranked.truncate(100);
+            }
+            return Ok(ranked);
+        }
         let version = lattice.version;
-        let dictionary = &lattice.dictionary;
+        let LatticeKind::Quick { dictionary, transitions } = &lattice.kind else {
+            unreachable!()
+        };
         let code = &lattice.code;
         if code.is_empty() || !code.bytes().all(|b| b.is_ascii_lowercase()) { return Ok(vec![]); }
         if joined && code.len() <= 2 { return self.rank_characters(lattice.source(0,code.len()),left,right); }
@@ -317,8 +426,8 @@ impl QuickEngine {
             crate::suggestion_request::check()?;
             let min_radicals = end & 1;
             let mut paths = Vec::new();
-            for &(start, index) in &lattice.transitions[end] {
-                let source = lattice.dictionary.codes[index].as_slice();
+            for &(start, index) in &transitions[end] {
+                let source = dictionary.codes[index].as_slice();
                 let best_prefix_score = cache.positions[start].first().map(|p| p.score).unwrap_or(0.0);
                 let expand_cap = if start == 0 {
                     1
@@ -495,8 +604,17 @@ fn english_prefix_cost(typed: &str, token: &str) -> Option<f32> {
 /// Key likelihood is exact for generated Quick candidates, and edit distance for
 /// English alternatives. It is evidence for calibration, not a language priority.
 pub fn mixed_features(e: &crate::neural::SequenceEvidence, text: &str, observed: &str) -> [f64; 4] {
+    mixed_features_with_max_code_len(e, text, observed, 2)
+}
+
+pub fn mixed_features_with_max_code_len(
+    e: &crate::neural::SequenceEvidence,
+    text: &str,
+    observed: &str,
+    max_code_len: usize,
+) -> [f64; 4] {
     let cost = if observed.is_empty() { 0. } else if text.chars().any(crate::tokenizer::is_han) {
-        observed.len().saturating_sub(2 * e.logical_units) as f64 * 4.0
+        observed.len().saturating_sub(max_code_len.max(1) * e.logical_units) as f64 * 4.0
     } else {
         let a = observed.to_ascii_lowercase(); let b = text.to_ascii_lowercase();
         let a = a.as_bytes(); let b = b.as_bytes();
@@ -526,9 +644,24 @@ pub fn mixed_score(features: [f64;4]) -> f64 {
 /// Calibrated sequence, per-unit, association and key evidence on one shared LM
 /// scale. Candidate scripts do not impose a priority on the final ordering.
 pub fn rank_mixed(lm: &mut HybridLanguageModel, left: &str, right: &str, candidates: &[String], observed: &str) -> Result<Vec<usize>, String> {
+    rank_mixed_with_max_code_len(lm, left, right, candidates, observed, 2)
+}
+
+pub fn rank_mixed_with_max_code_len(
+    lm: &mut HybridLanguageModel,
+    left: &str,
+    right: &str,
+    candidates: &[String],
+    observed: &str,
+    max_code_len: usize,
+) -> Result<Vec<usize>, String> {
     if let Some(model)=lm.neural.as_mut().filter(|m|m.has_byte_fallback()) {
         let scores=crate::neural::score_sequences(model,left,right,candidates)?;
-        let values: Vec<_> = scores.iter().zip(candidates).map(|(e,text)| mixed_score(mixed_features(e,text,observed))).collect();
+        let values: Vec<_> = scores
+            .iter()
+            .zip(candidates)
+            .map(|(e,text)| mixed_score(mixed_features_with_max_code_len(e,text,observed,max_code_len)))
+            .collect();
         let mut order:Vec<_>=(0..scores.len()).collect();
         order.sort_by(|&a,&b|values[b].total_cmp(&values[a]).then(a.cmp(&b)));
         return Ok(order);
@@ -591,10 +724,11 @@ mod tests {
             for code in ["hi","hion","qhion","hionhionhionhion"] {
                 crate::suggestion_request::run(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),|| {
                     let graph=engine.generate_lattice(version,code)?;
-                    assert_eq!(graph.transitions.len(),code.len()+1);
+                    let LatticeKind::Quick { dictionary, transitions } = &graph.kind else { panic!("Expected Quick lattice") };
+                    assert_eq!(transitions.len(),code.len()+1);
                     for end in 1..=code.len() {
-                        for &(start,index) in &graph.transitions[end] {
-                            assert_eq!(graph.source(start,end),graph.dictionary.codes[index]);
+                        for &(start,index) in &transitions[end] {
+                            assert_eq!(graph.source(start,end),dictionary.codes[index]);
                             assert_eq!(Some(index),QuickDictionary::code_index(&code[start..end]));
                         }
                     }
@@ -603,7 +737,8 @@ mod tests {
                 }).unwrap();
             }
             let graph=engine.generate_lattice(version,&"hion".repeat(70)).unwrap();
-            assert_eq!(graph.transitions.len(),281);
+            let LatticeKind::Quick { transitions, .. } = &graph.kind else { panic!("Expected Quick lattice") };
+            assert_eq!(transitions.len(),281);
         }
     }
 

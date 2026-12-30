@@ -1,4 +1,5 @@
 use crate::{
+    code_table::{CodeTable, CodeTableMeta, GenericCodeTable},
     counts::CsrLanguageModel,
     hybrid::HybridLanguageModel,
     quick::{QuickDictionary, QuickEngine},
@@ -62,9 +63,9 @@ pub extern "system" fn Java_com_madeinhk_cantonesevoicekeyboard_english_NativeSh
         let right:String=env.get_string(&right).map_err(|e|e.to_string())?.into();
         let centers_buf=read_opt_float_array(&env,&centers)?;
         let points_buf=read_opt_float_array(&env,&points)?;
-        if ![0,3,5].contains(&version) {return Err("Invalid composing request".into());}
         let engine=engines().lock().map_err(|_|"Registry poisoned")?.get(&handle).cloned().ok_or("Closed shared engine")?;
         let mut engine=engine.quick.lock().map_err(|_|"Shared engine poisoned")?;
+        if version < 0 || (version != 0 && !engine.has_table(version as u32)) {return Err("Invalid composing request".into());}
         crate::suggestion_request::run(token,||serde_json::to_string(&crate::suggestions::compose_with_touch(&mut engine,version as u32,&code,&left,&right,english!=0,&centers_buf,&points_buf)?).map_err(|e|e.to_string()))
     })();
     match result {
@@ -87,10 +88,10 @@ pub extern "system" fn Java_com_madeinhk_cantonesevoicekeyboard_english_NativeSh
         let right: String = env.get_string(&right).map_err(|e| e.to_string())?.into();
         let centers_buf = read_opt_float_array(&env, &centers)?;
         let points_buf = read_opt_float_array(&env, &points)?;
-        if ![0, 3, 5].contains(&version) { return Err("Invalid preview request".into()); }
         let engine = engines().lock().map_err(|_| "Registry poisoned")?
             .get(&handle).cloned().ok_or("Closed shared engine")?;
         let mut engine = engine.preview.lock().map_err(|_| "Preview engine poisoned")?;
+        if version < 0 || (version != 0 && !engine.has_table(version as u32)) { return Err("Invalid preview request".into()); }
         crate::suggestion_request::run(token, || serde_json::to_string(
             &crate::suggestions::preview_with_touch(&mut engine, version as u32, &code, &left, &right, english != 0, &centers_buf, &points_buf)?
         ).map_err(|e| e.to_string()))
@@ -496,6 +497,54 @@ pub extern "system" fn Java_com_madeinhk_cantonesevoicekeyboard_quick_NativeQuic
         }
     }
 }
+#[no_mangle]
+pub extern "system" fn Java_com_madeinhk_cantonesevoicekeyboard_quick_NativeQuickEngine_nativeRegisterTable(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    table_id: jint,
+    data: JByteArray,
+    meta_json: JString,
+) -> jni::sys::jboolean {
+    let result = (|| -> Result<(), String> {
+        if table_id <= 0 {
+            return Err("Table ID must be positive".into());
+        }
+        let bytes = env.convert_byte_array(data).map_err(|e| e.to_string())?;
+        let meta_str: String = env.get_string(&meta_json).map_err(|e| e.to_string())?.into();
+        let meta: CodeTableMeta = if meta_str.trim().is_empty() {
+            CodeTableMeta::default()
+        } else {
+            serde_json::from_str(&meta_str).map_err(|e| format!("Invalid table metadata JSON: {e}"))?
+        };
+        let table = CodeTable::Generic(GenericCodeTable::from_bytes(&bytes, meta)?);
+        let engine = engines()
+            .lock()
+            .map_err(|_| "Registry poisoned")?
+            .get(&handle)
+            .cloned()
+            .ok_or("Closed Quick engine")?;
+        engine
+            .quick
+            .lock()
+            .map_err(|_| "Quick engine poisoned")?
+            .register_table(table_id as u32, table.clone());
+        engine
+            .preview
+            .lock()
+            .map_err(|_| "Preview engine poisoned")?
+            .register_table(table_id as u32, table);
+        Ok(())
+    })();
+    match result {
+        Ok(()) => 1,
+        Err(error) => {
+            let _ = env.throw_new("java/lang/IllegalArgumentException", error);
+            0
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_madeinhk_cantonesevoicekeyboard_quick_NativeQuickEngine_nativeDestroy(
     _env: JNIEnv,
