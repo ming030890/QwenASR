@@ -158,6 +158,9 @@ enum LatticeKind {
         exact: Vec<String>,
         prefix: Vec<String>,
     },
+    Segmented {
+        transitions: Vec<Vec<(usize, Vec<String>)>>, // end position -> (start, candidates)
+    },
 }
 impl QuickCandidateLattice {
     fn source(&self, start: usize, end: usize) -> &[String] {
@@ -168,6 +171,11 @@ impl QuickCandidateLattice {
                 .map(|(_, index)| dictionary.codes[*index].as_slice())
                 .unwrap_or(&[]),
             LatticeKind::Generic { exact, .. } => exact.as_slice(),
+            LatticeKind::Segmented { transitions } => transitions[end]
+                .iter()
+                .find(|(s, _)| *s == start)
+                .map(|(_, cands)| cands.as_slice())
+                .unwrap_or(&[]),
         }
     }
 }
@@ -203,6 +211,9 @@ impl QuickEngine {
     }
 
     fn generate_generic_lattice(version: u32, table: &GenericCodeTable, raw_code: &str) -> QuickCandidateLattice {
+        if table.meta.segment_lattice {
+            return Self::generate_segmented_lattice(version, table, raw_code);
+        }
         let Some(norm) = table.normalize(raw_code) else {
             return QuickCandidateLattice {
                 version,
@@ -225,6 +236,48 @@ impl QuickEngine {
             version,
             code: norm,
             kind: LatticeKind::Generic { exact, prefix },
+        }
+    }
+
+    fn generate_segmented_lattice(version: u32, table: &GenericCodeTable, raw_code: &str) -> QuickCandidateLattice {
+        let Some(norm) = table.normalize_sequence(raw_code) else {
+            return QuickCandidateLattice {
+                version,
+                code: raw_code.to_owned(),
+                kind: LatticeKind::Segmented { transitions: vec![vec![]] },
+            };
+        };
+        let max_seg = table.meta.max_code_len.max(1);
+        let n = norm.len();
+        let mut transitions: Vec<Vec<(usize, Vec<String>)>> = vec![Vec::new(); n + 1];
+        for end in 1..=n {
+            let min_start = end.saturating_sub(max_seg);
+            for start in min_start..end {
+                if start > 0 && transitions[start].is_empty() {
+                    continue;
+                }
+                let exact = table.exact_vec(&norm[start..end]);
+                if !exact.is_empty() {
+                    transitions[end].push((start, exact));
+                }
+            }
+            // Allow prefix matching on the trailing partial syllable so incremental typing shows live candidates.
+            if end == n && transitions[end].is_empty() && table.meta.prefix_match {
+                for start in min_start..end {
+                    if start > 0 && transitions[start].is_empty() {
+                        continue;
+                    }
+                    let pref = table.lookup(&norm[start..end]);
+                    if !pref.is_empty() {
+                        transitions[end].push((start, pref));
+                    }
+                }
+            }
+        }
+        QuickCandidateLattice {
+            version,
+            code: norm,
+            kind: LatticeKind::Segmented { transitions },
         }
     }
 
@@ -275,10 +328,95 @@ impl QuickEngine {
         Ok(ranked)
     }
 
+    fn rank_segmented_lattice(
+        &mut self,
+        transitions: &[Vec<(usize, Vec<String>)>],
+        left: &str,
+        right: &str,
+        beam_width: usize,
+        seg_cap: usize,
+    ) -> Result<Vec<String>, String> {
+        let n = transitions.len().saturating_sub(1);
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        // Fast path: single-segment exact/prefix match with no multi-syllable split.
+        if transitions[n].len() == 1 && transitions[n][0].0 == 0 {
+            return self.rank_characters(&transitions[n][0].1, left, right);
+        }
+        let mut positions: Vec<Vec<Phrase>> = vec![Vec::new(); n + 1];
+        positions[0].push(Phrase {
+            text: String::new(),
+            score: 0.0,
+            joint: 0.0,
+            characters: 0,
+        });
+        for end in 1..=n {
+            crate::suggestion_request::check()?;
+            let mut paths: Vec<Phrase> = Vec::new();
+            for (start, source) in &transitions[end] {
+                if positions[*start].is_empty() || source.is_empty() {
+                    continue;
+                }
+                let prefixes: Vec<&Phrase> = positions[*start].iter().take(beam_width).collect();
+                let contexts: Vec<String> = prefixes
+                    .iter()
+                    .map(|p| format!("{left}{}", p.text))
+                    .collect();
+                let all_scores = sequence_scores_many(
+                    &mut self.lm,
+                    &mut self.distribution_cache,
+                    &contexts,
+                    right,
+                    source,
+                )?;
+                for (prefix, scores) in prefixes.into_iter().zip(all_scores) {
+                    crate::suggestion_request::check()?;
+                    let mut order: Vec<usize> = (0..source.len()).collect();
+                    order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
+                    order.truncate(seg_cap);
+                    for idx in order {
+                        let step = scores[idx];
+                        if !step.is_finite() {
+                            continue;
+                        }
+                        let joint = prefix.joint + step;
+                        paths.push(Phrase {
+                            text: format!("{}{}", prefix.text, source[idx]),
+                            score: joint,
+                            joint,
+                            characters: prefix.characters + 1,
+                        });
+                    }
+                }
+            }
+            paths.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.characters.cmp(&b.characters)));
+            let mut seen = HashSet::new();
+            paths.retain(|p| seen.insert(p.text.clone()));
+            paths.truncate(beam_width);
+            positions[end] = paths;
+        }
+        let mut results: Vec<String> = positions[n].iter().map(|p| p.text.clone()).collect();
+        // If there is also a direct single-syllable match at (0..n), append any remaining characters.
+        if let Some((_, direct)) = transitions[n].iter().find(|(s, _)| *s == 0) {
+            let ranked_direct = self.rank_characters(direct, left, right)?;
+            let mut seen: HashSet<String> = results.iter().cloned().collect();
+            for c in ranked_direct {
+                if seen.insert(c.clone()) {
+                    results.push(c);
+                }
+            }
+        }
+        Ok(results)
+    }
+
     pub fn rank_preview_lattice(&mut self, lattice: &QuickCandidateLattice, left: &str, right: &str)
         -> Result<Vec<String>, String> {
         if let LatticeKind::Generic { exact, prefix } = &lattice.kind {
             return self.rank_generic_lattice(exact, prefix, left, right);
+        }
+        if let LatticeKind::Segmented { transitions } = &lattice.kind {
+            return self.rank_segmented_lattice(transitions, left, right, 6, 8);
         }
         let code = &lattice.code;
         if code.len() <= 2 { return self.rank_characters(lattice.source(0,code.len()),left,right); }
@@ -312,6 +450,9 @@ impl QuickEngine {
         let lattice = self.generate_lattice(version, code)?;
         if let LatticeKind::Generic { exact, prefix } = &lattice.kind {
             return self.rank_generic_lattice(exact, prefix, left, right);
+        }
+        if let LatticeKind::Segmented { transitions } = &lattice.kind {
+            return self.rank_segmented_lattice(transitions, left, right, 6, 8);
         }
         if code.len() > 2 { return Ok(vec![]); }
         self.rank_characters(lattice.source(0,code.len()),left,right)
@@ -378,6 +519,13 @@ impl QuickEngine {
     pub fn rank_lattice(&mut self, lattice: &QuickCandidateLattice, left: &str, right: &str, joined: bool) -> Result<Vec<String>,String> {
         if let LatticeKind::Generic { exact, prefix } = &lattice.kind {
             let mut ranked = self.rank_generic_lattice(exact, prefix, left, right)?;
+            if !joined {
+                ranked.truncate(100);
+            }
+            return Ok(ranked);
+        }
+        if let LatticeKind::Segmented { transitions } = &lattice.kind {
+            let mut ranked = self.rank_segmented_lattice(transitions, left, right, 16, 24)?;
             if !joined {
                 ranked.truncate(100);
             }

@@ -50,6 +50,10 @@ pub struct CodeTableMeta {
     pub allowed_chars: String,
     #[serde(default = "default_max_prefix_candidates")]
     pub max_prefix_candidates: usize,
+    /// When true, continuous multi-segment inputs (e.g. Jyutping "neihou" -> "nei"+"hou")
+    /// are segmented via a lattice and scored with the shared LM.
+    #[serde(default)]
+    pub segment_lattice: bool,
 }
 
 impl Default for CodeTableMeta {
@@ -62,6 +66,7 @@ impl Default for CodeTableMeta {
             case_fold_ascii: true,
             allowed_chars: default_allowed_chars(),
             max_prefix_candidates: default_max_prefix_candidates(),
+            segment_lattice: false,
         }
     }
 }
@@ -76,6 +81,7 @@ impl CodeTableMeta {
             case_fold_ascii: true,
             allowed_chars: "abcdefghijklmnopqrstuvwxyz".into(),
             max_prefix_candidates: 256,
+            segment_lattice: false,
         }
     }
 
@@ -88,6 +94,7 @@ impl CodeTableMeta {
             case_fold_ascii: true,
             allowed_chars: "abcdefghijklmnopqrstuvwxyz".into(),
             max_prefix_candidates: 256,
+            segment_lattice: false,
         }
     }
 
@@ -100,6 +107,20 @@ impl CodeTableMeta {
             case_fold_ascii: false,
             allowed_chars: "12345*".into(),
             max_prefix_candidates: 256,
+            segment_lattice: false,
+        }
+    }
+
+    pub fn jyutping() -> Self {
+        Self {
+            max_code_len: 6,
+            complete_code_len: None,
+            prefix_match: true,
+            wildcard_char: None,
+            case_fold_ascii: true,
+            allowed_chars: "abcdefghijklmnopqrstuvwxyz".into(),
+            max_prefix_candidates: 64,
+            segment_lattice: true,
         }
     }
 
@@ -524,6 +545,14 @@ impl GenericCodeTable {
         if raw.is_empty() || raw.len() > self.meta.max_code_len {
             return None;
         }
+        self.normalize_sequence(raw)
+    }
+
+    /// Normalize an arbitrary-length sequence of allowed keys (used by segmented phonetic lattices).
+    pub fn normalize_sequence(&self, raw: &str) -> Option<String> {
+        if raw.is_empty() || raw.len() > 128 {
+            return None;
+        }
         let mut out = String::with_capacity(raw.len());
         for b in raw.bytes() {
             if b >= 128 {
@@ -892,5 +921,36 @@ oi\t代 付
         assert_eq!(joined.chinese, vec!["十", "干", "王"]);
         assert_eq!(joined.display, vec!["十", "干", "王"]);
         assert_eq!(joined.code_length, 2);
+    }
+
+    #[test]
+    fn segmented_lattice_decodes_multi_syllable_jyutping_and_partial_tail() {
+        use crate::hybrid::HybridLanguageModel;
+        use crate::quick::{QuickDictionary, QuickEngine};
+
+        let empty_quick = vec![0u8; 703 * 4];
+        let lm = HybridLanguageModel::with_neural(None, None, &[]).unwrap();
+        let mut engine = QuickEngine::new(
+            QuickDictionary::from_bytes(&empty_quick, 3).unwrap(),
+            QuickDictionary::from_bytes(&empty_quick, 5).unwrap(),
+            lm,
+        );
+
+        let jyutping = GenericCodeTable::from_tsv(
+            "nei\t你 呢\nhou\t好 號\ngwong\t廣\ndung\t東\nwaa\t話\n",
+            CodeTableMeta::jyutping(),
+        )
+        .unwrap();
+        let v2 = GenericCodeTable::from_bytes(&jyutping.to_ctbl_bytes(), CodeTableMeta::jyutping()).unwrap();
+        engine.register_table(30, CodeTable::Generic(v2));
+
+        assert_eq!(engine.candidates(30, "nei", "", "").unwrap(), vec!["你", "呢"]);
+        let neihou = engine.candidates(30, "neihou", "", "").unwrap();
+        assert!(neihou.contains(&"你好".to_string()), "got {neihou:?}");
+        let gdw = engine.candidates(30, "gwongdungwaa", "", "").unwrap();
+        assert!(gdw.contains(&"廣東話".to_string()), "got {gdw:?}");
+        // Trailing partial syllable ("neih" -> "nei" + prefix("h"))
+        let partial = engine.candidates(30, "neih", "", "").unwrap();
+        assert!(partial.contains(&"你好".to_string()), "got {partial:?}");
     }
 }
