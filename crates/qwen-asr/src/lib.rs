@@ -57,6 +57,7 @@ pub mod adapter;
 pub mod affinity;
 pub mod align;
 pub mod audio;
+pub mod tiny_backend;
 #[cfg(any(feature = "ios", feature = "android", feature = "macos-ffi"))]
 pub mod c_api;
 pub mod config;

@@ -187,6 +187,11 @@ enum VadMsg {
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
+enum NativeAsrHandle {
+    Qwen(*mut crate::c_api::QwenAsrEngine),
+    Tiny(Box<crate::tiny_backend::TinyAsrAndroidEngine>),
+}
+
 struct VadAsrSession {
     session_id: u64,
     engine_addr: usize,
@@ -567,6 +572,121 @@ fn start_asr_worker(
     })
 }
 
+fn start_tiny_asr_worker(
+    session_id: u64,
+    engine_addr: usize,
+    java_vm: Arc<jni::JavaVM>,
+    listener: GlobalRef,
+    rx: mpsc::Receiver<VadMsg>,
+    queued_samples: Arc<AtomicU64>,
+    save_audio_dir: Option<String>,
+) -> JoinHandle<()> {
+    thread::spawn(move || {
+        let trace = latency_enabled();
+        TRACE_SESSION.with(|id| id.set(session_id));
+        let _worker_resources = ResourceProbe::start(trace, "worker_total");
+        crate::affinity::ensure_current_thread_pinned();
+
+        let handle = unsafe { &*(engine_addr as *const NativeAsrHandle) };
+        let tiny = match handle {
+            NativeAsrHandle::Tiny(t) => t,
+            _ => return,
+        };
+        let Some(mut session) = tiny.new_session() else {
+            return;
+        };
+
+        let mut committed = Vec::new();
+        let mut partial = String::new();
+        let mut last_hypothesis = String::new();
+        let mut all_audio_samples: Vec<i16> = Vec::new();
+
+        while let Ok(msg) = rx.recv() {
+            match msg {
+                VadMsg::Audio { mut samples, .. } => {
+                    queued_samples.fetch_sub(samples.len() as u64, Ordering::Relaxed);
+                    // Drain any queued audio chunks so we process in larger batches if backlogged
+                    let mut stop_msg: Option<bool> = None;
+                    while let Ok(next) = rx.try_recv() {
+                        match next {
+                            VadMsg::Audio { samples: more, .. } => {
+                                queued_samples.fetch_sub(more.len() as u64, Ordering::Relaxed);
+                                samples.extend_from_slice(&more);
+                            }
+                            VadMsg::Stop { finalize } => {
+                                stop_msg = Some(finalize);
+                                break;
+                            }
+                        }
+                    }
+
+                    if save_audio_dir.is_some() {
+                        all_audio_samples.extend(
+                            samples
+                                .iter()
+                                .map(|&s| (s.clamp(-1.0, 1.0) * 32767.0) as i16),
+                        );
+                    }
+
+                    let events = session.push(&samples);
+                    let hyp = crate::tiny_backend::apply_session_events(
+                        events,
+                        &mut committed,
+                        &mut partial,
+                    );
+                    if !hyp.is_empty() && hyp != last_hypothesis {
+                        notify_hypothesis(&java_vm, &listener, &hyp);
+                        last_hypothesis = hyp;
+                    }
+
+                    if let Some(finalize) = stop_msg {
+                        if finalize {
+                            let fin_events = session.finish();
+                            let final_hyp = crate::tiny_backend::apply_session_events(
+                                fin_events,
+                                &mut committed,
+                                &mut partial,
+                            );
+                            if final_hyp != last_hypothesis {
+                                notify_hypothesis(&java_vm, &listener, &final_hyp);
+                            }
+                            notify_complete(&java_vm, &listener);
+                        }
+                        if let Some(ref dir) = save_audio_dir {
+                            if !all_audio_samples.is_empty() {
+                                let wav_path = format!("{}/session_audio.wav", dir);
+                                let _ = write_wav_file(&wav_path, &all_audio_samples, 16000);
+                            }
+                        }
+                        break;
+                    }
+                }
+                VadMsg::Stop { finalize } => {
+                    if finalize {
+                        let fin_events = session.finish();
+                        let final_hyp = crate::tiny_backend::apply_session_events(
+                            fin_events,
+                            &mut committed,
+                            &mut partial,
+                        );
+                        if final_hyp != last_hypothesis {
+                            notify_hypothesis(&java_vm, &listener, &final_hyp);
+                        }
+                        notify_complete(&java_vm, &listener);
+                    }
+                    if let Some(ref dir) = save_audio_dir {
+                        if !all_audio_samples.is_empty() {
+                            let wav_path = format!("{}/session_audio.wav", dir);
+                            let _ = write_wav_file(&wav_path, &all_audio_samples, 16000);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    })
+}
+
 /// Runtime build gate, independent of the Rust library's optimization profile.
 #[no_mangle]
 pub unsafe extern "system" fn Java_com_qwenasr_QAsrEngine_nativeConfigureDiagnostics(
@@ -608,13 +728,26 @@ pub unsafe extern "system" fn Java_com_qwenasr_QAsrEngine_nativeLoadModel(
         }
     }
     let _resources = ResourceProbe::with_scope(latency_enabled(), "model_load", 0, true);
+
+    // Prefer ARM64-optimized TinyASR (Zapformer v10 INT4) when `model.tzf` is present.
+    if std::path::Path::new(&dir_str).join("model.tzf").is_file() {
+        return match crate::tiny_backend::TinyAsrAndroidEngine::load(&dir_str, n_threads) {
+            Some(tiny) => Box::into_raw(Box::new(NativeAsrHandle::Tiny(Box::new(tiny)))) as jlong,
+            None => 0,
+        };
+    }
+
     let dir_c = match CString::new(dir_str) {
         Ok(c) => c,
         Err(_) => return 0,
     };
 
     let engine_ptr = crate::c_api::qwen_asr_load_model(dir_c.as_ptr(), n_threads, 0);
-    engine_ptr as jlong
+    if engine_ptr.is_null() {
+        0
+    } else {
+        Box::into_raw(Box::new(NativeAsrHandle::Qwen(engine_ptr))) as jlong
+    }
 }
 
 /// Transcribe direct byte buffer contents without copying memory (zero-copy).
@@ -642,33 +775,45 @@ pub unsafe extern "system" fn Java_com_qwenasr_QAsrEngine_nativeTranscribePcmDir
 
     // Cast the raw byte buffer pointer to a float PCM sample pointer
     let samples_ptr = address_ptr as *const f32;
-
-    let result_c = crate::c_api::qwen_asr_transcribe_pcm(
-        handle as *mut crate::c_api::QwenAsrEngine,
-        samples_ptr,
-        size_in_samples,
-    );
-
-    if result_c.is_null() {
-        return std::ptr::null_mut();
-    }
-
-    let result_cstr = CStr::from_ptr(result_c);
-    let result_str = match result_cstr.to_str() {
-        Ok(s) => s,
-        Err(_) => {
-            crate::c_api::qwen_asr_free_string(result_c);
-            return std::ptr::null_mut();
+    let wrapper = &*(handle as *const NativeAsrHandle);
+    match wrapper {
+        NativeAsrHandle::Tiny(tiny) => {
+            let slice = std::slice::from_raw_parts(samples_ptr, size_in_samples as usize);
+            let text = tiny.transcribe_pcm(slice);
+            return match env.new_string(&text) {
+                Ok(js) => js.into_raw(),
+                Err(_) => std::ptr::null_mut(),
+            };
         }
-    };
+        NativeAsrHandle::Qwen(qwen_ptr) => {
+            let result_c = crate::c_api::qwen_asr_transcribe_pcm(
+                *qwen_ptr,
+                samples_ptr,
+                size_in_samples,
+            );
 
-    let jstr = match env.new_string(result_str) {
-        Ok(js) => js.into_raw(),
-        Err(_) => std::ptr::null_mut(),
-    };
+            if result_c.is_null() {
+                return std::ptr::null_mut();
+            }
 
-    crate::c_api::qwen_asr_free_string(result_c);
-    jstr
+            let result_cstr = CStr::from_ptr(result_c);
+            let result_str = match result_cstr.to_str() {
+                Ok(s) => s,
+                Err(_) => {
+                    crate::c_api::qwen_asr_free_string(result_c);
+                    return std::ptr::null_mut();
+                }
+            };
+
+            let jstr = match env.new_string(result_str) {
+                Ok(js) => js.into_raw(),
+                Err(_) => std::ptr::null_mut(),
+            };
+
+            crate::c_api::qwen_asr_free_string(result_c);
+            jstr
+        }
+    }
 }
 
 /// Set transcription language configuration.
@@ -688,19 +833,22 @@ pub unsafe extern "system" fn Java_com_qwenasr_QAsrEngine_nativeSetLanguage(
         Err(_) => return JNI_FALSE,
     };
 
-    let lang_c = match CString::new(lang_str) {
-        Ok(c) => c,
-        Err(_) => return JNI_FALSE,
-    };
-
-    if crate::c_api::qwen_asr_set_language(
-        handle as *mut crate::c_api::QwenAsrEngine,
-        lang_c.as_ptr(),
-    ) == 0
-    {
-        JNI_TRUE
-    } else {
-        JNI_FALSE
+    let wrapper = &mut *(handle as *mut NativeAsrHandle);
+    match wrapper {
+        NativeAsrHandle::Tiny(tiny) => {
+            if tiny.set_language(&lang_str) { JNI_TRUE } else { JNI_FALSE }
+        }
+        NativeAsrHandle::Qwen(qwen_ptr) => {
+            let lang_c = match CString::new(lang_str) {
+                Ok(c) => c,
+                Err(_) => return JNI_FALSE,
+            };
+            if crate::c_api::qwen_asr_set_language(*qwen_ptr, lang_c.as_ptr()) == 0 {
+                JNI_TRUE
+            } else {
+                JNI_FALSE
+            }
+        }
     }
 }
 
@@ -721,8 +869,11 @@ pub unsafe extern "system" fn Java_com_qwenasr_QAsrEngine_nativeSetPrompt(
         Err(_) => return,
     };
 
-    let engine = &mut *(handle as *mut crate::c_api::QwenAsrEngine);
-    let _ = engine.ctx.set_prompt(&prompt_str);
+    let wrapper = &mut *(handle as *mut NativeAsrHandle);
+    if let NativeAsrHandle::Qwen(qwen_ptr) = wrapper {
+        let engine = &mut **qwen_ptr;
+        let _ = engine.ctx.set_prompt(&prompt_str);
+    }
 }
 
 /// Set transcription segment seconds.
@@ -734,7 +885,10 @@ pub unsafe extern "system" fn Java_com_qwenasr_QAsrEngine_nativeSetSegmentSec(
     sec: jfloat,
 ) {
     if handle != 0 {
-        crate::c_api::qwen_asr_set_segment_sec(handle as *mut crate::c_api::QwenAsrEngine, sec);
+        let wrapper = &mut *(handle as *mut NativeAsrHandle);
+        if let NativeAsrHandle::Qwen(qwen_ptr) = wrapper {
+            crate::c_api::qwen_asr_set_segment_sec(*qwen_ptr, sec);
+        }
     }
 }
 
@@ -746,7 +900,10 @@ pub unsafe extern "system" fn Java_com_qwenasr_QAsrEngine_nativeFree(
     handle: jlong,
 ) {
     if handle != 0 {
-        crate::c_api::qwen_asr_free(handle as *mut crate::c_api::QwenAsrEngine);
+        let wrapper = Box::from_raw(handle as *mut NativeAsrHandle);
+        if let NativeAsrHandle::Qwen(qwen_ptr) = *wrapper {
+            crate::c_api::qwen_asr_free(qwen_ptr);
+        }
     }
 }
 
@@ -758,13 +915,16 @@ pub unsafe extern "system" fn Java_com_qwenasr_QAsrEngine_nativePreloadEncoder(
     handle: jlong,
 ) {
     if handle != 0 {
-        let engine = &mut *(handle as *mut crate::c_api::QwenAsrEngine);
-        engine.capture_resources = ResourceProbe::with_scope(latency_enabled(), "capture_total", 0, true);
-        let trace = latency_enabled();
-        let _resources = ResourceProbe::with_scope(trace, "encoder_preload_api", 0, true);
-        if trace {
-            log_prefetch("encoder_api", 0, engine.ctx._safetensors.preload_encoder_profiled());
-        } else { engine.ctx.preload_encoder(); }
+        let wrapper = &mut *(handle as *mut NativeAsrHandle);
+        if let NativeAsrHandle::Qwen(qwen_ptr) = wrapper {
+            let engine = &mut **qwen_ptr;
+            engine.capture_resources = ResourceProbe::with_scope(latency_enabled(), "capture_total", 0, true);
+            let trace = latency_enabled();
+            let _resources = ResourceProbe::with_scope(trace, "encoder_preload_api", 0, true);
+            if trace {
+                log_prefetch("encoder_api", 0, engine.ctx._safetensors.preload_encoder_profiled());
+            } else { engine.ctx.preload_encoder(); }
+        }
     }
 }
 
@@ -776,8 +936,11 @@ pub unsafe extern "system" fn Java_com_qwenasr_QAsrEngine_nativePreloadDecoder(
     handle: jlong,
 ) {
     if handle != 0 {
-        let engine = &mut *(handle as *mut crate::c_api::QwenAsrEngine);
-        engine.ctx.preload_decoder();
+        let wrapper = &mut *(handle as *mut NativeAsrHandle);
+        if let NativeAsrHandle::Qwen(qwen_ptr) = wrapper {
+            let engine = &mut **qwen_ptr;
+            engine.ctx.preload_decoder();
+        }
     }
 }
 
@@ -802,12 +965,6 @@ pub unsafe extern "system" fn Java_com_qwenasr_QAsrEngine_nativeStartVadSession(
     let resources = ResourceProbe::with_scope(latency_enabled(), "session_total", session_id, true);
     if latency_enabled() {
         latency_log(&format!("event=session_created session_id={}", session_id));
-    }
-    // Immediately trigger eager readahead of Shard 1 (Encoder: 320 MB)
-    let engine = &mut *(handle as *mut crate::c_api::QwenAsrEngine);
-    {
-        let _resources = ResourceProbe::with_scope(latency_enabled(), "encoder_preload", session_id, false);
-        engine.ctx.preload_encoder();
     }
 
     let save_dir_opt: Option<String> = if !save_audio_dir.is_null() {
@@ -843,18 +1000,42 @@ pub unsafe extern "system" fn Java_com_qwenasr_QAsrEngine_nativeStartVadSession(
     let (tx, rx) = mpsc::channel();
     let queued_samples = Arc::new(AtomicU64::new(0));
     let closed = Arc::new(AtomicBool::new(false));
-    let mut capture_resources = engine.capture_resources.take();
-    if let Some(resources) = &mut capture_resources { resources.session_id = session_id; }
-    let worker = start_asr_worker(
-        session_id,
-        handle as usize,
-        Arc::new(java_vm),
-        listener_ref,
-        rx,
-        queued_samples.clone(),
-        save_dir_opt.clone(),
-        closed.clone(),
-    );
+
+    let wrapper = &mut *(handle as *mut NativeAsrHandle);
+    let (worker, capture_resources) = match wrapper {
+        NativeAsrHandle::Tiny(_) => {
+            let w = start_tiny_asr_worker(
+                session_id,
+                handle as usize,
+                Arc::new(java_vm),
+                listener_ref,
+                rx,
+                queued_samples.clone(),
+                save_dir_opt.clone(),
+            );
+            (w, None)
+        }
+        NativeAsrHandle::Qwen(qwen_ptr) => {
+            let engine = &mut **qwen_ptr;
+            {
+                let _resources = ResourceProbe::with_scope(latency_enabled(), "encoder_preload", session_id, false);
+                engine.ctx.preload_encoder();
+            }
+            let mut cap = engine.capture_resources.take();
+            if let Some(r) = &mut cap { r.session_id = session_id; }
+            let w = start_asr_worker(
+                session_id,
+                *qwen_ptr as usize,
+                Arc::new(java_vm),
+                listener_ref,
+                rx,
+                queued_samples.clone(),
+                save_dir_opt.clone(),
+                closed.clone(),
+            );
+            (w, cap)
+        }
+    };
 
     let session = VadAsrSession {
         session_id,
@@ -959,8 +1140,11 @@ pub unsafe extern "system" fn Java_com_qwenasr_QAsrEngine_nativeStopVadSession(
             session.session_id
         ));
     }
-    let engine = &mut *(session.engine_addr as *mut crate::c_api::QwenAsrEngine);
-    let _ = engine.ctx.set_prompt("");
+    let wrapper = &mut *(session.engine_addr as *mut NativeAsrHandle);
+    if let NativeAsrHandle::Qwen(qwen_ptr) = wrapper {
+        let engine = &mut **qwen_ptr;
+        let _ = engine.ctx.set_prompt("");
+    }
 }
 
 #[cfg(test)]

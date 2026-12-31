@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/qwen-asr", "crates/qwen-asr-cli", "crates/yue-tools"]
+members = ["crates/qwen-asr", "crates/qwen-asr-cli", "crates/yue-tools", "crates/tinyasr"]
 exclude = ["flutter/qwen_asr/rust", "crates/cantonese-ngram"]  # Independent libraries
 
 [workspace.package]

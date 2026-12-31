@@ -574,6 +574,7 @@ dependencies = [
  "libc",
  "serde_json",
  "silero_vad_rust",
+ "tinyasr",
 ]
 
 [[package]]
@@ -891,6 +892,10 @@ dependencies = [
  "quote",
  "syn",
 ]
+
+[[package]]
+name = "tinyasr"
+version = "0.1.0"
 
 [[package]]
 name = "tinystr"
