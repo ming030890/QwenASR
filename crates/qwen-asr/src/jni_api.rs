@@ -253,6 +253,19 @@ fn notify_hypothesis(java_vm: &jni::JavaVM, listener: &GlobalRef, text: &str) {
     }
 }
 
+fn notify_delta(java_vm: &jni::JavaVM, listener: &GlobalRef, text_delta: &str) {
+    if let Ok(mut env) = java_vm.attach_current_thread() {
+        if let Ok(j_text) = env.new_string(text_delta) {
+            let _ = env.call_method(
+                listener.as_obj(),
+                "onTranscriptDelta",
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(&JObject::from(j_text))],
+            );
+        }
+    }
+}
+
 fn notify_complete(java_vm: &jni::JavaVM, listener: &GlobalRef) {
     if let Ok(mut env) = java_vm.attach_current_thread() {
         let _ = env.call_method(listener.as_obj(), "onTranscriptComplete", "()V", &[]);
@@ -585,7 +598,7 @@ fn start_tiny_asr_worker(
         let trace = latency_enabled();
         TRACE_SESSION.with(|id| id.set(session_id));
         let _worker_resources = ResourceProbe::start(trace, "worker_total");
-        crate::affinity::ensure_current_thread_pinned();
+        crate::affinity::pin_current_thread_to_fastest_cluster();
 
         let handle = unsafe { &*(engine_addr as *const NativeAsrHandle) };
         let tiny = match handle {
@@ -597,7 +610,7 @@ fn start_tiny_asr_worker(
         };
 
         let mut committed = Vec::new();
-        let mut partial = String::new();
+        let mut partial = Vec::new();
         let mut last_hypothesis = String::new();
         let mut all_audio_samples: Vec<i16> = Vec::new();
 
@@ -650,6 +663,9 @@ fn start_tiny_asr_worker(
                             if final_hyp != last_hypothesis {
                                 notify_hypothesis(&java_vm, &listener, &final_hyp);
                             }
+                            if !final_hyp.is_empty() {
+                                notify_delta(&java_vm, &listener, &final_hyp);
+                            }
                             notify_complete(&java_vm, &listener);
                         }
                         if let Some(ref dir) = save_audio_dir {
@@ -671,6 +687,9 @@ fn start_tiny_asr_worker(
                         );
                         if final_hyp != last_hypothesis {
                             notify_hypothesis(&java_vm, &listener, &final_hyp);
+                        }
+                        if !final_hyp.is_empty() {
+                            notify_delta(&java_vm, &listener, &final_hyp);
                         }
                         notify_complete(&java_vm, &listener);
                     }

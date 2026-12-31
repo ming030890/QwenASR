@@ -86,11 +86,26 @@ impl TinyAsrAndroidEngine {
     }
 }
 
+fn is_cjk_or_cjk_punct(c: char) -> bool {
+    matches!(
+        c,
+        '\u{3000}'..='\u{303F}' // CJK Symbols and Punctuation (。、「」『』etc.)
+        | '\u{3400}'..='\u{4DBF}' // CJK Extension A
+        | '\u{4E00}'..='\u{9FFF}' // CJK Unified Ideographs
+        | '\u{F900}'..='\u{FAFF}' // CJK Compatibility Ideographs
+        | '\u{FF00}'..='\u{FFEF}' // Fullwidth Forms (，！？：；（）etc.)
+    )
+}
+
 pub fn join_words(words: &[Word]) -> String {
     let mut out = String::new();
     for w in words {
         if !out.is_empty() && !w.join {
-            out.push(' ');
+            let prev_cjk = out.chars().next_back().is_some_and(is_cjk_or_cjk_punct);
+            let next_cjk = w.text.chars().next().is_some_and(is_cjk_or_cjk_punct);
+            if !(prev_cjk && next_cjk) {
+                out.push(' ');
+            }
         }
         out.push_str(&w.text);
     }
@@ -100,47 +115,95 @@ pub fn join_words(words: &[Word]) -> String {
 pub fn apply_session_events(
     events: Vec<Event>,
     committed: &mut Vec<Word>,
-    partial: &mut String,
+    partial: &mut Vec<Word>,
 ) -> String {
-    let mut partial_words: Vec<Word> = Vec::new();
-    let mut has_partial_update = false;
     for ev in events {
         match ev {
             Event::Partial { open, tail } => {
-                partial_words.clear();
-                partial_words.extend(open);
-                partial_words.extend(tail);
-                has_partial_update = true;
+                partial.clear();
+                partial.extend(open);
+                partial.extend(tail);
             }
             Event::Commit(words) => {
                 committed.extend(words);
-                partial_words.clear();
                 partial.clear();
-                has_partial_update = false;
             }
             Event::Replace(words) => {
                 *committed = words;
-                partial_words.clear();
                 partial.clear();
-                has_partial_update = false;
             }
             Event::Eou { .. } => {}
         }
     }
-    if has_partial_update {
-        *partial = join_words(&partial_words);
+    if partial.is_empty() {
+        return join_words(committed);
     }
-    let mut full = join_words(committed);
-    let p = partial.trim();
-    if !p.is_empty() {
-        let needs_space = !full.is_empty()
-            && !full.ends_with(' ')
-            && !partial_words.first().is_some_and(|w| w.join)
-            && p.as_bytes()[0].is_ascii_alphanumeric();
-        if needs_space {
-            full.push(' ');
+    let mut combined = Vec::with_capacity(committed.len() + partial.len());
+    combined.extend_from_slice(committed);
+    combined.extend_from_slice(partial);
+    join_words(&combined)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn w(text: &str, join: bool) -> Word {
+        Word {
+            text: text.to_string(),
+            start: 0.0,
+            end: 0.1,
+            join,
         }
-        full.push_str(p);
     }
-    full
+
+    #[test]
+    fn join_words_handles_cjk_commits_and_code_switching() {
+        // Two committed CJK sentences (each starts with join=false): no ASCII space between them
+        let words = vec![w("好開心。", false), w("多謝你。", false)];
+        assert_eq!(join_words(&words), "好開心。多謝你。");
+
+        // Code-switching preserves spaces around English tokens
+        let cs = vec![
+            w("我個", false),
+            w("BB", false),
+            w("差唔多", false),
+            w("very", false),
+            w("good", false),
+        ];
+        assert_eq!(join_words(&cs), "我個 BB 差唔多 very good");
+
+        // Char-unit CJK words with join=true stay joined
+        let chars = vec![w("你", false), w("好", true), w("呀。", true)];
+        assert_eq!(join_words(&chars), "你好呀。");
+    }
+
+    #[test]
+    fn apply_session_events_preserves_partial_join_across_empty_pushes() {
+        let mut committed = vec![w("佢話。", false)];
+        let mut partial = Vec::new();
+
+        let h1 = apply_session_events(
+            vec![Event::Partial {
+                open: vec![w("你好", false)],
+                tail: vec![w("呀", true)],
+            }],
+            &mut committed,
+            &mut partial,
+        );
+        assert_eq!(h1, "佢話。你好呀");
+
+        // Empty push should keep exact same hypothesis
+        let h2 = apply_session_events(vec![], &mut committed, &mut partial);
+        assert_eq!(h2, "佢話。你好呀");
+
+        // Commit clears partial and joins cleanly
+        let h3 = apply_session_events(
+            vec![Event::Commit(vec![w("你好呀。", false)])],
+            &mut committed,
+            &mut partial,
+        );
+        assert_eq!(h3, "佢話。你好呀。");
+        assert!(partial.is_empty());
+    }
 }
