@@ -44,6 +44,8 @@ pub(crate) const CAP: i64 = 20 * SR;
 /// Silence after the audio of a full pass (the model writes the last word only once it has heard some).
 pub(crate) const TAIL: usize = 12800;
 
+pub type NbestRescorer = alloc::boxed::Box<dyn FnMut(&[(f32, String)]) -> usize + Send>;
+
 pub struct Session<'m> {
     m: &'m Models,
     opt: Options,
@@ -88,6 +90,8 @@ pub struct Session<'m> {
     last_frozen: Vec<(f64, String)>, // last few frozen words (end s, norm) to dedup late stream tail after freeze
     committed: Vec<Vec<Word>>, // kept only when tinypar is set, to format with full context at finish()
     ctx_graph: Option<crate::context::ContextGraph>, // context biasing for full-context re-decodes
+    rescorer: Option<NbestRescorer>,                 // optional external LM N-best rescorer on final passes
+    rescore_beam: usize,
 }
 
 impl<'m> Session<'m> {
@@ -140,7 +144,16 @@ impl<'m> Session<'m> {
             last_frozen: Vec::new(),
             committed: Vec::new(),
             ctx_graph: None,
+            rescorer: None,
+            rescore_beam: 8,
         })
+    }
+
+    /// Attach an optional external N-best LM rescorer invoked only on `final_pass` (sentence end / finish),
+    /// adding zero latency to mid-utterance live streaming refreshes.
+    pub fn set_rescorer(&mut self, rescorer: Option<NbestRescorer>, rescore_beam: usize) {
+        self.rescorer = rescorer;
+        self.rescore_beam = rescore_beam.max(2);
     }
 
     /// Bias full-context re-decodes toward rare / OOV words automatically extracted from prioritized raw text sources
@@ -363,7 +376,43 @@ impl<'m> Session<'m> {
         // the search on this thread: other threads sleep through its small steps (fewer cycles, a few ms later);
         // in low_cpu mode, mid-sentence live refreshes use greedy (beam 1), while sentence-end / finish use opt.beam
         let beam = if self.opt.low_cpu && !final_pass { 1 } else { self.opt.beam };
-        let tk = self.m.asr.full(&x, self.lang, beam, true, self.ctx_graph.as_ref());
+        let o0 = self.open0 as f64 / SR as f64 - 0.02;
+        let tk = if final_pass && self.rescorer.is_some() {
+            let rbeam = self.rescore_beam.max(beam);
+            let nbest = self.m.asr.full_nbest(&x, self.lang, rbeam, true, self.ctx_graph.as_ref());
+            if nbest.len() >= 2 {
+                let mut unique_cands: Vec<(f32, String)> = Vec::new();
+                let mut unique_toks: Vec<Vec<Token>> = Vec::new();
+                for (lp, toks) in nbest {
+                    let mapped: Vec<Token> = toks
+                        .iter()
+                        .map(|t| Token { frame: map[(t.frame as usize).min(map.len() - 1)] as u32, ..*t })
+                        .collect();
+                    let ws = words(&self.m.asr.pieces, &mapped, 0.0);
+                    let mut text = String::new();
+                    for w in ws.iter().filter(|w| w.t >= o0) {
+                        if !text.is_empty() && !w.join {
+                            text.push(' ');
+                        }
+                        text.push_str(&w.w);
+                    }
+                    if !unique_cands.iter().any(|(_, s)| *s == text) {
+                        unique_cands.push((lp, text));
+                        unique_toks.push(toks);
+                    }
+                }
+                if unique_cands.len() >= 2 {
+                    let best_idx = self.rescorer.as_mut().unwrap()(&unique_cands).min(unique_toks.len() - 1);
+                    unique_toks.swap_remove(best_idx)
+                } else {
+                    unique_toks.into_iter().next().unwrap_or_default()
+                }
+            } else {
+                nbest.into_iter().next().map(|(_, t)| t).unwrap_or_default()
+            }
+        } else {
+            self.m.asr.full(&x, self.lang, beam, true, self.ctx_graph.as_ref())
+        };
         let secs = match (t0, self.now()) {
             (Some(a), Some(b)) => b - a,
             _ => x.len() as f64 / SR as f64 * self.opt.decode_rtf as f64,

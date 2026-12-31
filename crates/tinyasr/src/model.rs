@@ -2209,7 +2209,7 @@ impl Model {
         }
     }
 
-    fn beam_tdt(
+    fn beam_tdt_hyps(
         &self,
         dur: &Linear,
         enc: &[f32],
@@ -2217,7 +2217,7 @@ impl Model {
         lang: usize,
         beam: usize,
         ctx: Option<&crate::context::ContextGraph>,
-    ) -> Vec<Token> {
+    ) -> Vec<Hyp> {
         let ep = self.joiner.enc.apply(enc, t);
         let mut ihc = IhCache::default();
         let (out, ids) = &self.joiner.out[lang];
@@ -2350,109 +2350,85 @@ impl Model {
                 h.logp += cg.finalize(h.ctx);
             }
         }
+        done
+    }
+
+    fn beam_tdt(
+        &self,
+        dur: &Linear,
+        enc: &[f32],
+        t: usize,
+        lang: usize,
+        beam: usize,
+        ctx: Option<&crate::context::ContextGraph>,
+    ) -> Vec<Token> {
+        let done = self.beam_tdt_hyps(dur, enc, t, lang, beam, ctx);
         Model::best(&done)
     }
 
     pub fn nbest_tdt(&self, audio: &[f32], lang: usize, beam: usize) -> Vec<(f32, String)> {
+        self.nbest_tdt_with_ilm(audio, lang, beam)
+            .into_iter()
+            .map(|(lp, _, _, s)| (lp, s))
+            .collect()
+    }
+
+    /// Zero-encoder Internal Language Model (ILM) log-probability over non-blank tokens
+    /// (Meng et al., ICASSP 2021): `sum_u log P_ILM(y_u | y_{<u})` using `tanh(0 + dec_out)`.
+    fn ilm_score(&self, toks: &[Token], lang: usize) -> f32 {
+        let mut dec = Decoding::new(self, lang);
+        let (out, ids) = &self.joiner.out[lang];
+        let jd = self.joiner.enc.n();
+        let mut h = vec![0.0f32; jd];
+        let mut total = 0.0f32;
+        for tok in toks {
+            for (dst, &o) in h.iter_mut().zip(&dec.out) {
+                *dst = tanh(o);
+            }
+            let logit = out.apply(&h, 1);
+            let mut m = f32::NEG_INFINITY;
+            let mut target_logit = f32::NEG_INFINITY;
+            for (j, &val) in logit.iter().enumerate() {
+                let id = ids[j];
+                if id != 0 {
+                    if val > m {
+                        m = val;
+                    }
+                    if id == tok.id {
+                        target_logit = val;
+                    }
+                }
+            }
+            if target_logit.is_finite() {
+                let mut sum_exp = 0.0f32;
+                for (j, &val) in logit.iter().enumerate() {
+                    if ids[j] != 0 {
+                        sum_exp += exp(val - m);
+                    }
+                }
+                total += target_logit - (m + sum_exp.ln());
+            }
+            self.advance(&mut dec, tok.id);
+        }
+        total
+    }
+
+    pub fn nbest_tdt_with_ilm(&self, audio: &[f32], lang: usize, beam: usize) -> Vec<(f32, f32, usize, String)> {
         let Some((enc, te)) = self.encode_audio(audio, lang) else { return Vec::new() };
         let Some(dur) = &self.dur else { return Vec::new() };
-        let mut hyps = self.beam_tdt_hyps(dur, &enc, te, lang, beam);
+        let mut hyps = self.beam_tdt_hyps(dur, &enc, te, lang, beam, None);
         hyps.sort_by(|a, b| b.logp.total_cmp(&a.logp));
         hyps.into_iter().map(|h| {
+            let ilm = self.ilm_score(&h.toks, lang);
+            let ntok = h.toks.len();
             let ws = crate::text::words(&self.pieces, &h.toks, 0.0);
             let mut s = String::new();
             for w in &ws {
                 if !s.is_empty() && !w.join { s.push(' '); }
                 s.push_str(&w.w);
             }
-            (h.logp, s)
+            (h.logp, ilm, ntok, s)
         }).collect()
-    }
-
-    fn beam_tdt_hyps(&self, dur: &Linear, enc: &[f32], t: usize, lang: usize, beam: usize) -> Vec<Hyp> {
-        let ep = self.joiner.enc.apply(enc, t);
-        let jd = self.joiner.enc.n();
-        let (out, ids) = &self.joiner.out[lang];
-        let mut buckets: Vec<Vec<Hyp>> = (0..t).map(|_| Vec::new()).collect();
-        buckets[0] = self.start_beam(lang);
-        let mut done: Vec<Hyp> = Vec::new();
-        let mut h = vec![0.0; jd];
-        let mut ihc = IhCache::default();
-        let push = |dst: &mut Vec<Hyp>, nh: Hyp| {
-            if let Some(e) = dst.iter_mut().find(|e| e.dec.ctx == nh.dec.ctx && e.toks.len() == nh.toks.len() && e.toks.iter().zip(&nh.toks).all(|(a, b)| a.id == b.id)) {
-                if nh.logp > e.logp { *e = nh; }
-            } else {
-                dst.push(nh);
-            }
-        };
-        let keep = |v: &mut Vec<Hyp>, cap: usize| {
-            if v.len() > cap {
-                v.sort_by(|a, b| b.logp.total_cmp(&a.logp));
-                v.truncate(cap);
-            }
-        };
-        for i in 0..t {
-            let mut cur = core::mem::take(&mut buckets[i]);
-            let e = &ep[i * jd..(i + 1) * jd];
-            for _ in 0..TDT_MAX_SYM {
-                keep(&mut cur, beam);
-                if cur.is_empty() { break; }
-                let (mut pend, mut pids) = (Vec::new(), Vec::new());
-                for hy in &mut cur {
-                    if hy.pending {
-                        let id = hy.toks.last().map(|x| x.id).unwrap_or(0);
-                        hy.pending = false;
-                        pend.push(&mut hy.dec);
-                        pids.push(id);
-                    }
-                }
-                if !pend.is_empty() { self.advance_batch(&mut pend, &pids, &mut ihc); }
-                let mut stay: Vec<Hyp> = Vec::new();
-                for hy in cur {
-                    crate::kernels::vector(#[inline(always)] || h.iter_mut().zip(e).zip(&hy.dec.out).for_each(|((v, e), o)| *v = tanh(e + o)));
-                    let logit = out.apply(&h, 1);
-                    let dl = dur.apply(&h, 1);
-                    let m = logit.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                    let lse = crate::kernels::log_sum_exp(&logit, m);
-                    let dm = dl.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                    let dlse = crate::kernels::log_sum_exp(&dl, dm);
-                    // top-beam token candidates + blank
-                    let mut top: Vec<(usize, f32)> = (0..logit.len()).map(|j| (j, logit[j] - lse)).collect();
-                    let ktop = (beam + 1).min(top.len());
-                    top.select_nth_unstable_by(ktop - 1, |a, b| b.1.total_cmp(&a.1));
-                    top.truncate(ktop);
-                    // best duration for blank (d >= 1) and for tokens (d >= 0)
-                    let mut bd_blk = 1usize;
-                    for d in 2..dl.len() { if dl[d] > dl[bd_blk] { bd_blk = d; } }
-                    let mut bd_tok = 0usize;
-                    for d in 1..dl.len() { if dl[d] > dl[bd_tok] { bd_tok = d; } }
-                    for (j, lp) in top {
-                        let id = ids[j];
-                        let (d, dlp) = if id == 0 { (bd_blk, dl[bd_blk] - dlse) } else { (bd_tok, dl[bd_tok] - dlse) };
-                        let mut nh = hy.clone();
-                        nh.logp += lp + dlp;
-                        if id != 0 {
-                            nh.toks.push(Token { id, frame: i as u32, logp: lp });
-                            nh.pending = true;
-                        }
-                        if d == 0 { push(&mut stay, nh); }
-                        else if i + d >= t { push(&mut done, nh); }
-                        else { push(&mut buckets[i + d], nh); }
-                    }
-                }
-                cur = stay;
-            }
-            for mut hy in cur {
-                if hy.pending {
-                    let id = hy.toks.last().map(|x| x.id).unwrap_or(0);
-                    self.advance(&mut hy.dec, id);
-                    hy.pending = false;
-                }
-                if i + 1 >= t { push(&mut done, hy); } else { push(&mut buckets[i + 1], hy); }
-            }
-        }
-        keep(&mut done, beam);
-        done
     }
 
     fn start_beam(&self, lang: usize) -> Vec<Hyp> {
@@ -2514,6 +2490,31 @@ impl Model {
             Some((enc, te)) => self.search(&enc, te, lang, beam, serial_dec, ctx),
             None => Vec::new(),
         }
+    }
+
+    /// Full-context decode returning up to `beam` surviving hypotheses `(logp, tokens)` sorted best-first.
+    pub fn full_nbest(
+        &self,
+        audio: &[f32],
+        lang: usize,
+        beam: usize,
+        serial_dec: bool,
+        ctx: Option<&crate::context::ContextGraph>,
+    ) -> Vec<(f32, Vec<Token>)> {
+        let Some((enc, te)) = self.encode_audio(audio, lang) else {
+            return Vec::new();
+        };
+        let search = || {
+            if beam > 1 {
+                if let Some(dur) = &self.dur {
+                    let mut done = self.beam_tdt_hyps(dur, &enc, te, lang, beam, ctx);
+                    done.sort_by(|a, b| b.logp.total_cmp(&a.logp));
+                    return done.into_iter().map(|h| (h.logp, h.toks)).collect();
+                }
+            }
+            vec![(0.0, self.search(&enc, te, lang, beam, false, ctx))]
+        };
+        if serial_dec { crate::par::serial(search) } else { search() }
     }
 
     /// The full-context encoder output of `audio` (frames at 25 Hz x 512, their count); None if it is too short.

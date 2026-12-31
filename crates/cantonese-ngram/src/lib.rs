@@ -79,6 +79,8 @@ pub(crate) fn displayable(token: &str) -> bool {
     !token.is_empty()
         && token != "<blank>"
         && !matches!(token, "[PAD]" | "[BOS]" | "[UNK]")
+        && !token.contains("##")
+        && !token.starts_with("[byte:")
         && !token.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 

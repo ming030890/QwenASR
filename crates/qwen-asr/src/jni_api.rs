@@ -835,6 +835,29 @@ pub unsafe extern "system" fn Java_com_qwenasr_QAsrEngine_nativeTranscribePcmDir
     }
 }
 
+/// Attach shared keyboard neural LM (`model.cng` bytes) for TinyASR final-pass N-best rescoring.
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_qwenasr_QAsrEngine_nativeSetLanguageModelBytes(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    bytes: jni::objects::JByteArray,
+) -> jboolean {
+    if handle == 0 || bytes.is_null() {
+        return JNI_FALSE;
+    }
+    let Ok(raw) = env.convert_byte_array(&bytes) else {
+        return JNI_FALSE;
+    };
+    let wrapper = &mut *(handle as *mut NativeAsrHandle);
+    match wrapper {
+        NativeAsrHandle::Tiny(tiny) => {
+            if tiny.set_language_model_bytes(&raw) { JNI_TRUE } else { JNI_FALSE }
+        }
+        NativeAsrHandle::Qwen(_) => JNI_FALSE,
+    }
+}
+
 /// Set transcription language configuration.
 #[no_mangle]
 pub unsafe extern "system" fn Java_com_qwenasr_QAsrEngine_nativeSetLanguage(

@@ -137,29 +137,224 @@ fn quantize_dynamic_act(x: &[f32]) -> (Vec<i8>, f32) {
     (q, scale)
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn sdot_i8(
+    mut acc: std::arch::aarch64::int32x4_t,
+    a: std::arch::aarch64::int8x16_t,
+    b: std::arch::aarch64::int8x16_t,
+) -> std::arch::aarch64::int32x4_t {
+    core::arch::asm!(
+        "sdot {acc:v}.4s, {a:v}.16b, {b:v}.16b",
+        acc = inout(vreg) acc,
+        a = in(vreg) a,
+        b = in(vreg) b,
+        options(pure, nomem, nostack),
+    );
+    acc
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn dot_i8_sdot(qw: &[i8], qx: &[i8]) -> i32 {
+    use std::arch::aarch64::*;
+    let len = qw.len();
+    let wp = qw.as_ptr();
+    let xp = qx.as_ptr();
+    let mut acc0 = vdupq_n_s32(0);
+    let mut acc1 = vdupq_n_s32(0);
+    let mut i = 0;
+    while i + 32 <= len {
+        acc0 = sdot_i8(acc0, vld1q_s8(wp.add(i)), vld1q_s8(xp.add(i)));
+        acc1 = sdot_i8(acc1, vld1q_s8(wp.add(i + 16)), vld1q_s8(xp.add(i + 16)));
+        i += 32;
+    }
+    while i + 16 <= len {
+        acc0 = sdot_i8(acc0, vld1q_s8(wp.add(i)), vld1q_s8(xp.add(i)));
+        i += 16;
+    }
+    let mut sum = vaddvq_s32(vaddq_s32(acc0, acc1));
+    while i < len {
+        sum += *wp.add(i) as i32 * *xp.add(i) as i32;
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn matvec_i8_scaled_sdot(
+    qw: &[i8],
+    scales: &[f32],
+    qx: &[i8],
+    sx: f32,
+    rows: usize,
+    cols: usize,
+    out: &mut [f32],
+) {
+    use std::arch::aarch64::*;
+    let n16 = cols / 16 * 16;
+    let xp = qx.as_ptr();
+    let mut r = 0;
+    while r + 4 <= rows {
+        let mut acc0 = vdupq_n_s32(0);
+        let mut acc1 = vdupq_n_s32(0);
+        let mut acc2 = vdupq_n_s32(0);
+        let mut acc3 = vdupq_n_s32(0);
+        let p0 = qw.as_ptr().add(r * cols);
+        let p1 = qw.as_ptr().add((r + 1) * cols);
+        let p2 = qw.as_ptr().add((r + 2) * cols);
+        let p3 = qw.as_ptr().add((r + 3) * cols);
+        let mut i = 0;
+        while i < n16 {
+            let x = vld1q_s8(xp.add(i));
+            acc0 = sdot_i8(acc0, vld1q_s8(p0.add(i)), x);
+            acc1 = sdot_i8(acc1, vld1q_s8(p1.add(i)), x);
+            acc2 = sdot_i8(acc2, vld1q_s8(p2.add(i)), x);
+            acc3 = sdot_i8(acc3, vld1q_s8(p3.add(i)), x);
+            i += 16;
+        }
+        let mut s0 = vaddvq_s32(acc0);
+        let mut s1 = vaddvq_s32(acc1);
+        let mut s2 = vaddvq_s32(acc2);
+        let mut s3 = vaddvq_s32(acc3);
+        for k in n16..cols {
+            let xv = *xp.add(k) as i32;
+            s0 += *p0.add(k) as i32 * xv;
+            s1 += *p1.add(k) as i32 * xv;
+            s2 += *p2.add(k) as i32 * xv;
+            s3 += *p3.add(k) as i32 * xv;
+        }
+        out[r] = (s0 as f32) * (sx * scales[r]);
+        out[r + 1] = (s1 as f32) * (sx * scales[r + 1]);
+        out[r + 2] = (s2 as f32) * (sx * scales[r + 2]);
+        out[r + 3] = (s3 as f32) * (sx * scales[r + 3]);
+        r += 4;
+    }
+    while r < rows {
+        let s = dot_i8_sdot(&qw[r * cols..(r + 1) * cols], qx);
+        out[r] = (s as f32) * (sx * scales[r]);
+        r += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn matvec_i8_scaled_batch4_sdot(
+    mat: &Int8RowMatrix,
+    qxs: &[(Vec<i8>, f32); 4],
+) -> [Vec<f32>; 4] {
+    use std::arch::aarch64::*;
+    let rows = mat.rows;
+    let cols = mat.cols;
+    let mut out = [
+        vec![0.0f32; rows],
+        vec![0.0f32; rows],
+        vec![0.0f32; rows],
+        vec![0.0f32; rows],
+    ];
+    let n16 = cols / 16 * 16;
+    let x0p = qxs[0].0.as_ptr();
+    let x1p = qxs[1].0.as_ptr();
+    let x2p = qxs[2].0.as_ptr();
+    let x3p = qxs[3].0.as_ptr();
+    let sx0 = qxs[0].1;
+    let sx1 = qxs[1].1;
+    let sx2 = qxs[2].1;
+    let sx3 = qxs[3].1;
+
+    // 2x4 register blocking: 2 weight rows x 4 input vectors = 8 sdot accumulators
+    let mut r = 0;
+    while r + 2 <= rows {
+        let mut a00 = vdupq_n_s32(0);
+        let mut a01 = vdupq_n_s32(0);
+        let mut a02 = vdupq_n_s32(0);
+        let mut a03 = vdupq_n_s32(0);
+        let mut a10 = vdupq_n_s32(0);
+        let mut a11 = vdupq_n_s32(0);
+        let mut a12 = vdupq_n_s32(0);
+        let mut a13 = vdupq_n_s32(0);
+        let wp0 = mat.q.as_ptr().add(r * cols);
+        let wp1 = mat.q.as_ptr().add((r + 1) * cols);
+        let mut i = 0;
+        while i < n16 {
+            let w0 = vld1q_s8(wp0.add(i));
+            let w1 = vld1q_s8(wp1.add(i));
+            let x0 = vld1q_s8(x0p.add(i));
+            let x1 = vld1q_s8(x1p.add(i));
+            let x2 = vld1q_s8(x2p.add(i));
+            let x3 = vld1q_s8(x3p.add(i));
+            a00 = sdot_i8(a00, w0, x0);
+            a01 = sdot_i8(a01, w0, x1);
+            a02 = sdot_i8(a02, w0, x2);
+            a03 = sdot_i8(a03, w0, x3);
+            a10 = sdot_i8(a10, w1, x0);
+            a11 = sdot_i8(a11, w1, x1);
+            a12 = sdot_i8(a12, w1, x2);
+            a13 = sdot_i8(a13, w1, x3);
+            i += 16;
+        }
+        let mut s0 = [vaddvq_s32(a00), vaddvq_s32(a01), vaddvq_s32(a02), vaddvq_s32(a03)];
+        let mut s1 = [vaddvq_s32(a10), vaddvq_s32(a11), vaddvq_s32(a12), vaddvq_s32(a13)];
+        for k in n16..cols {
+            let w0v = *wp0.add(k) as i32;
+            let w1v = *wp1.add(k) as i32;
+            for c in 0..4 {
+                let xv = qxs[c].0[k] as i32;
+                s0[c] += w0v * xv;
+                s1[c] += w1v * xv;
+            }
+        }
+        let sr0 = mat.scales[r];
+        let sr1 = mat.scales[r + 1];
+        out[0][r] = (s0[0] as f32) * (sx0 * sr0);
+        out[1][r] = (s0[1] as f32) * (sx1 * sr0);
+        out[2][r] = (s0[2] as f32) * (sx2 * sr0);
+        out[3][r] = (s0[3] as f32) * (sx3 * sr0);
+        out[0][r + 1] = (s1[0] as f32) * (sx0 * sr1);
+        out[1][r + 1] = (s1[1] as f32) * (sx1 * sr1);
+        out[2][r + 1] = (s1[2] as f32) * (sx2 * sr1);
+        out[3][r + 1] = (s1[3] as f32) * (sx3 * sr1);
+        r += 2;
+    }
+    while r < rows {
+        let row_slice = &mat.q[r * cols..(r + 1) * cols];
+        let sr = mat.scales[r];
+        for c in 0..4 {
+            out[c][r] = (dot_i8_sdot(row_slice, &qxs[c].0) as f32) * (qxs[c].1 * sr);
+        }
+        r += 1;
+    }
+    out
+}
+
 #[inline]
 fn dot_i8(qw: &[i8], qx: &[i8]) -> i32 {
     debug_assert_eq!(qw.len(), qx.len());
     #[cfg(target_arch = "aarch64")]
-    unsafe {
-        use std::arch::aarch64::*;
-        let n16 = qw.len() / 16 * 16;
-        let mut acc = vdupq_n_s32(0);
-        let mut i = 0;
-        while i < n16 {
-            let w = vld1q_s8(qw.as_ptr().add(i));
-            let x = vld1q_s8(qx.as_ptr().add(i));
-            // Values are clamped to [-127, 127], so pairwise sum <= 2 * 16129 = 32258 <= i16::MAX!
-            let p0 = vmull_s8(vget_low_s8(w), vget_low_s8(x));
-            let p1 = vmull_high_s8(w, x);
-            acc = vpadalq_s16(acc, vpaddq_s16(p0, p1));
-            i += 16;
+    {
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            return unsafe { dot_i8_sdot(qw, qx) };
         }
-        let mut sum = vaddvq_s32(acc);
-        for k in n16..qw.len() {
-            sum += qw[k] as i32 * qx[k] as i32;
+        unsafe {
+            use std::arch::aarch64::*;
+            let n16 = qw.len() / 16 * 16;
+            let mut acc = vdupq_n_s32(0);
+            let mut i = 0;
+            while i < n16 {
+                let w = vld1q_s8(qw.as_ptr().add(i));
+                let x = vld1q_s8(qx.as_ptr().add(i));
+                let p0 = vmull_s8(vget_low_s8(w), vget_low_s8(x));
+                let p1 = vmull_high_s8(w, x);
+                acc = vpadalq_s16(acc, vpaddq_s16(p0, p1));
+                i += 16;
+            }
+            let mut sum = vaddvq_s32(acc);
+            for k in n16..qw.len() {
+                sum += qw[k] as i32 * qx[k] as i32;
+            }
+            return sum;
         }
-        sum
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
@@ -176,6 +371,15 @@ fn matvec_i8_scaled(
     cols: usize,
 ) -> Vec<f32> {
     let mut out = vec![0.0f32; rows];
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            unsafe {
+                matvec_i8_scaled_sdot(qw, scales, qx, sx, rows, cols, &mut out);
+            }
+            return out;
+        }
+    }
     let mut r = 0;
     #[cfg(target_arch = "aarch64")]
     unsafe {
@@ -244,6 +448,12 @@ fn matvec_i8_scaled_batch4(
         quantize_dynamic_act(xs[2]),
         quantize_dynamic_act(xs[3]),
     ];
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            return unsafe { matvec_i8_scaled_batch4_sdot(mat, &qxs) };
+        }
+    }
     let rows = mat.rows;
     let cols = mat.cols;
     #[cfg(not(target_arch = "aarch64"))]
@@ -1365,7 +1575,7 @@ mod tests {
             model.log_probabilities(&ids)?;
             let want = targets.iter().map(|&id| expected[id]).collect::<Vec<_>>();
             assert_eq!(model.log_probabilities_for(&ids, &targets)?, want);
-            for i in 0..64 {
+            for i in 0..256 {
                 crate::suggestion_request::remember(&[usize::MAX, i], &filler);
             }
             assert!(crate::suggestion_request::cached_targets(&ids, &targets).is_none());

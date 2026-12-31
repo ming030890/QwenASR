@@ -38,6 +38,9 @@ pub struct EnglishCandidatePool {
 pub(crate) struct LexicalTables {
     pub(crate) tokens: Vec<String>,
     pub(crate) ids: HashMap<String, usize>,
+    pub(crate) lower_words: HashMap<String, usize>,
+    pub(crate) prefix_subwords: HashMap<String, usize>,
+    pub(crate) cont_subwords: HashMap<String, usize>,
     pub(crate) english: Regex,
     pub(crate) spellings: Vec<(String, Vec<usize>)>,
     pub(crate) spelling_index: crate::spelling_index::SpellingIndex,
@@ -95,12 +98,39 @@ impl LexicalTables {
                 }
             }
         }
+        let mut lower_words = HashMap::new();
+        let mut prefix_subwords = HashMap::new();
+        let mut cont_subwords = HashMap::new();
+        for (id, tok) in tokens.iter().enumerate() {
+            if id < 264 {
+                continue;
+            }
+            if let Some(s) = tok.strip_prefix("##") {
+                cont_subwords.insert(s.to_string(), id);
+            } else if let Some(s) = tok.strip_suffix("##") {
+                prefix_subwords.insert(s.to_string(), id);
+            } else if !tok.is_empty()
+                && tok
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'\'' || b == b'-')
+            {
+                let lower = tok.to_ascii_lowercase();
+                if *tok == lower {
+                    lower_words.insert(lower, id);
+                } else {
+                    lower_words.entry(lower).or_insert(id);
+                }
+            }
+        }
         let spelling_index = crate::spelling_index::SpellingIndex::new(spellings.iter().map(|(w, _)| w.as_str()));
         let channel = crate::english_channel::Decoder::new(&spellings, &english_word_ids);
         let swipe_lexicon = crate::swipe::SwipeLexicon::new(&spellings, &english_word_ids);
         Ok(Self {
             tokens,
             ids,
+            lower_words,
+            prefix_subwords,
+            cont_subwords,
             english: Regex::new(r"^[A-Za-z0-9]+(?:['’\-][A-Za-z0-9]+)*").unwrap(),
             spellings,
             spelling_index,
@@ -125,6 +155,49 @@ impl LexicalTables {
             units += 1;
             if let Some(&id) = self.ids.get(unit) {
                 output.push(id);
+            } else if !self.cont_subwords.is_empty()
+                && unit.len() >= 2
+                && unit
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'\'' || b == b'-')
+            {
+                let lower = unit.to_ascii_lowercase();
+                if let Some(&id) = self.lower_words.get(&lower) {
+                    output.push(id);
+                } else {
+                    let bytes = lower.as_bytes();
+                    let n = bytes.len();
+                    let mut start = 0usize;
+                    while start < n {
+                        let mut found = None;
+                        let max_end = n.min(start + 24);
+                        for sub_end in (start + 1..=max_end).rev() {
+                            let sub = &lower[start..sub_end];
+                            if start == 0 {
+                                if let Some(&id) = self.prefix_subwords.get(sub) {
+                                    found = Some((id, sub_end));
+                                    break;
+                                }
+                                if sub_end < n {
+                                    if let Some(&id) = self.lower_words.get(sub) {
+                                        found = Some((id, sub_end));
+                                        break;
+                                    }
+                                }
+                            } else if let Some(&id) = self.cont_subwords.get(sub) {
+                                found = Some((id, sub_end));
+                                break;
+                            }
+                        }
+                        if let Some((id, sub_end)) = found {
+                            output.push(id);
+                            start = sub_end;
+                        } else {
+                            output.push(self.ids[&format!("[byte:{:02x}]", bytes[start])]);
+                            start += 1;
+                        }
+                    }
+                }
             } else {
                 output.extend(unit.as_bytes().iter().map(|b| self.ids[&format!("[byte:{b:02x}]")]));
             }

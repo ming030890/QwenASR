@@ -5,12 +5,30 @@
 //! runs on a single high-clock cluster (`one_clock()`), cutting live streaming latency.
 
 use std::path::Path;
+#[cfg(feature = "kblm")]
+use std::collections::HashMap;
+#[cfg(feature = "kblm")]
+use std::sync::{Arc, Mutex};
 use tinyasr::{Event, Models, Options, Session, Transcription, Word, DEFAULT_BEAM};
+
+#[cfg(feature = "kblm")]
+use cantonese_engine::neural::NeuralLanguageModel;
+
+/// 5-fold OOF CV calibrated rescoring weights for KBLM05-16K (225M) on eval_359
+/// (median across folds: alpha=0.32/0.18/0.32/0.32/0.32, beta=1.0/0.1/1.0/1.0/0.6).
+#[cfg(feature = "kblm")]
+const KBLM_RESCORE_ALPHA: f32 = 0.28;
+#[cfg(feature = "kblm")]
+const KBLM_RESCORE_BETA: f32 = 0.80;
+#[cfg(feature = "kblm")]
+const KBLM_RESCORE_BEAM: usize = 8;
 
 pub struct TinyAsrAndroidEngine {
     pub models: Models,
     pub lang: String,
     pub n_threads: usize,
+    #[cfg(feature = "kblm")]
+    lm: Option<Arc<Mutex<NeuralLanguageModel>>>,
 }
 
 impl TinyAsrAndroidEngine {
@@ -49,7 +67,28 @@ impl TinyAsrAndroidEngine {
             models,
             lang,
             n_threads: threads,
+            #[cfg(feature = "kblm")]
+            lm: None,
         })
+    }
+
+    /// Attach the shared keyboard neural LM (`model.cng` bytes) for final-pass N-best rescoring.
+    pub fn set_language_model_bytes(&mut self, bytes: &[u8]) -> bool {
+        #[cfg(feature = "kblm")]
+        {
+            match NeuralLanguageModel::from_bytes(bytes) {
+                Ok(lm) => {
+                    self.lm = Some(Arc::new(Mutex::new(lm)));
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+        #[cfg(not(feature = "kblm"))]
+        {
+            let _ = bytes;
+            false
+        }
     }
 
     pub fn set_language(&mut self, language: &str) -> bool {
@@ -66,6 +105,17 @@ impl TinyAsrAndroidEngine {
 
     pub fn transcribe_pcm(&self, samples: &[f32]) -> String {
         crate::affinity::pin_current_thread_to_fastest_cluster();
+        #[cfg(feature = "kblm")]
+        if self.lm.is_some() {
+            if let Some(mut session) = self.new_session() {
+                let mut committed = Vec::new();
+                let mut partial = Vec::new();
+                let evs = session.push(samples);
+                let _ = apply_session_events(evs, &mut committed, &mut partial);
+                let fin_evs = session.finish();
+                return apply_session_events(fin_evs, &mut committed, &mut partial);
+            }
+        }
         let Ok(mut tr) = Transcription::new(&self.models, &self.lang, DEFAULT_BEAM) else {
             return String::new();
         };
@@ -82,8 +132,95 @@ impl TinyAsrAndroidEngine {
         crate::affinity::pin_current_thread_to_fastest_cluster();
         let mut opt = Options::default();
         opt.beam = DEFAULT_BEAM;
-        Session::new(&self.models, &self.lang, opt).ok()
+        let mut session = Session::new(&self.models, &self.lang, opt).ok()?;
+        #[cfg(feature = "kblm")]
+        if let Some(lm_arc) = &self.lm {
+            let lm_clone = Arc::clone(lm_arc);
+            session.set_rescorer(
+                Some(Box::new(move |cands: &[(f32, String)]| {
+                    rescore_nbest_with_kblm(&lm_clone, cands)
+                })),
+                KBLM_RESCORE_BEAM,
+            );
+        }
+        Some(session)
     }
+}
+
+#[cfg(feature = "kblm")]
+fn rescore_nbest_with_kblm(
+    lm_arc: &Arc<Mutex<NeuralLanguageModel>>,
+    cands: &[(f32, String)],
+) -> usize {
+    if cands.len() < 2 {
+        return 0;
+    }
+    let Ok(mut lm) = lm_arc.lock() else {
+        return 0;
+    };
+    let (nleft, _nright) = lm.context_lengths();
+    let initial = lm.context("", "");
+    let mut indices: HashMap<Vec<usize>, usize> = HashMap::new();
+    let mut groups: Vec<(Vec<usize>, Vec<(usize, usize, usize)>)> = Vec::new();
+    let mut paths: Vec<Vec<f32>> = Vec::with_capacity(cands.len());
+    let mut tok_counts: Vec<usize> = Vec::with_capacity(cands.len());
+
+    for (ci, (_, text)) in cands.iter().enumerate() {
+        let (tokens, _units) = lm.tokenize_with_units(text);
+        let mut context = initial.clone();
+        paths.push(vec![0.0; tokens.len()]);
+        tok_counts.push(tokens.len());
+        for (pos, &tok) in tokens.iter().enumerate() {
+            if tok < 3 || !lm.supports_candidate(&context, tok) {
+                if nleft > 0 {
+                    context[..nleft].rotate_left(1);
+                    context[nleft - 1] = tok.min(lm.vocabulary_size() - 1);
+                }
+                continue;
+            }
+            let next_idx = groups.len();
+            let g = *indices.entry(context.clone()).or_insert_with(|| {
+                groups.push((context.clone(), Vec::new()));
+                next_idx
+            });
+            groups[g].1.push((ci, pos, tok));
+            if nleft > 0 {
+                context[..nleft].rotate_left(1);
+                context[nleft - 1] = tok;
+            }
+        }
+    }
+
+    let mut requests = Vec::with_capacity(groups.len());
+    let mut mappings = Vec::with_capacity(groups.len());
+    for (ctx, targets) in groups {
+        let toks: Vec<usize> = targets.iter().map(|&(_, _, t)| t).collect();
+        requests.push((ctx, toks));
+        mappings.push(targets);
+    }
+    if !requests.is_empty() {
+        if let Ok(all_scores) = lm.log_probabilities_for_many(&requests) {
+            for (targets, scores) in mappings.into_iter().zip(all_scores) {
+                for ((ci, pos, _), s) in targets.into_iter().zip(scores) {
+                    paths[ci][pos] = s;
+                }
+            }
+        } else {
+            return 0;
+        }
+    }
+
+    let mut best_idx = 0usize;
+    let mut best_score = f32::NEG_INFINITY;
+    for (ci, (asr_lp, _)) in cands.iter().enumerate() {
+        let lm_lp: f32 = paths[ci].iter().sum();
+        let score = *asr_lp + KBLM_RESCORE_ALPHA * lm_lp + KBLM_RESCORE_BETA * (tok_counts[ci] as f32);
+        if score > best_score {
+            best_score = score;
+            best_idx = ci;
+        }
+    }
+    best_idx
 }
 
 fn is_cjk_or_cjk_punct(c: char) -> bool {

@@ -1,29 +1,29 @@
 {
   "means": [
-    -1.6315314599445887,
-    -2.1576028083051955,
+    -1.269660438810076,
+    -0.3353912298168455,
     1.2238023400220643
   ],
   "scales": [
-    4.16634049790322,
-    4.339325500035801,
+    3.9440149340654838,
+    3.2975230576604537,
     1.4229599218366238
   ],
   "weights": [
-    1.5613708083619289,
-    1.2644828653116844,
-    -0.06285390165256176,
-    1.050332085848678
+    1.2385203871412274,
+    0.7322465265072344,
+    0.17328922955696174,
+    0.7702762903941497
   ],
-  "threshold": 0.8971007127633285,
-  "regularization": 0.01,
-  "calibration_f05": 0.9333333333333333,
+  "threshold": 0.8437283826559672,
+  "regularization": 0.1,
+  "calibration_f05": 0.9036144578313253,
   "features": [
     "surface_logp_minus_literal",
     "surface_logp_minus_best_word_edit_score",
     "log1p_surface_count_minus_log1p_bare_count"
   ],
-  "model_sha256": "4764a0581b1462c6cd50d133d0cb21bc6f0543966238797c97bab598f8fc0d0b",
+  "model_sha256": "fcfb0fa4675e1657b38ce02d1ad15c7a58c707d8fd733e08f25b80f412e422c9",
   "forms_sha256": "610b016b874e823de73b41a1c9fb62705e7af15a463f6e3a5542e3102cdbc9a8",
   "training_rows": 112,
   "calibration_rows": 20,

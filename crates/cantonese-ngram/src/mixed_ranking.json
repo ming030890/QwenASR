@@ -11,7 +11,7 @@
     "cohesion_log_probability",
     "english_key_edit_distance"
   ],
-  "model_sha256": "4764a0581b1462c6cd50d133d0cb21bc6f0543966238797c97bab598f8fc0d0b",
+  "model_sha256": "fcfb0fa4675e1657b38ce02d1ad15c7a58c707d8fd733e08f25b80f412e422c9",
   "cohort_sha256": "54d71e0adb493d470e2a4eb43639e623e1f792bb7a73c6313d3bbf698e2214fe",
   "seed": "mixed-ranking-20261021-v1",
   "fit_rows": 150,

@@ -267,6 +267,12 @@ impl Models {
         let k = self.one_lang(lang)?;
         Ok(self.with_threads(|| self.asr.nbest_tdt(audio, k, beam)))
     }
+
+    /// Return top-N TDT beam hypotheses `(asr_logp, ilm_logp, asr_tokens, text)` for ILM + LM rescoring.
+    pub fn nbest_audio_with_ilm(&self, audio: &[f32], lang: &str, beam: usize) -> Result<Vec<(f32, f32, usize, String)>, String> {
+        let k = self.one_lang(lang)?;
+        Ok(self.with_threads(|| self.asr.nbest_tdt_with_ilm(audio, k, beam)))
+    }
 }
 
 /// Session settings.
