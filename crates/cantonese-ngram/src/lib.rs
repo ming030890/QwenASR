@@ -1,6 +1,8 @@
 //! Unified Cantonese handwriting, Quick input, swipe, and KBLM03 ranking engine.
+pub mod anotheropencc;
 pub mod code_table;
 pub mod counts;
+pub mod opencc;
 pub mod cnn;
 pub mod kblm;
 mod cnn_spelling;

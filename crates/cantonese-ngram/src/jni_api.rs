@@ -605,6 +605,115 @@ pub extern "system" fn Java_com_madeinhk_cantonesevoicekeyboard_quick_NativeQuic
     }
 }
 
+static OPENCC_ENGINES: OnceLock<Mutex<HashMap<i64, Arc<crate::opencc::OpenCcEngine>>>> = OnceLock::new();
+static NEXT_OPENCC: AtomicI64 = AtomicI64::new(1);
+fn opencc_engines() -> &'static Mutex<HashMap<i64, Arc<crate::opencc::OpenCcEngine>>> {
+    OPENCC_ENGINES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_madeinhk_cantonesevoicekeyboard_opencc_NativeOpenCc_nativeCreateFromFd(
+    mut env: JNIEnv,
+    _class: JClass,
+    fd: jint,
+    offset: jlong,
+    length: jlong,
+) -> jlong {
+    let result = (|| -> Result<crate::opencc::OpenCcEngine, String> {
+        if fd < 0 || offset < 0 || length <= 0 {
+            return Err("Invalid OpenCC fd range".into());
+        }
+        #[cfg(unix)]
+        {
+            crate::opencc::OpenCcEngine::from_fd(fd, offset as u64, length as usize)
+        }
+        #[cfg(not(unix))]
+        {
+            Err("OpenCC mmap requires Unix".into())
+        }
+    })();
+    match result {
+        Ok(engine) => {
+            let id = NEXT_OPENCC.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut reg) = opencc_engines().lock() {
+                reg.insert(id, Arc::new(engine));
+                id
+            } else {
+                0
+            }
+        }
+        Err(error) => {
+            let _ = env.throw_new("java/lang/IllegalArgumentException", error);
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_madeinhk_cantonesevoicekeyboard_opencc_NativeOpenCc_nativeCreateFromBytes(
+    mut env: JNIEnv,
+    _class: JClass,
+    data: JByteArray,
+) -> jlong {
+    let result = (|| -> Result<crate::opencc::OpenCcEngine, String> {
+        let bytes = env.convert_byte_array(data).map_err(|e| e.to_string())?;
+        crate::opencc::OpenCcEngine::from_bytes(&bytes)
+    })();
+    match result {
+        Ok(engine) => {
+            let id = NEXT_OPENCC.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut reg) = opencc_engines().lock() {
+                reg.insert(id, Arc::new(engine));
+                id
+            } else {
+                0
+            }
+        }
+        Err(error) => {
+            let _ = env.throw_new("java/lang/IllegalArgumentException", error);
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_madeinhk_cantonesevoicekeyboard_opencc_NativeOpenCc_nativeConvert(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    text: JString,
+    to_simplified: jni::sys::jboolean,
+) -> jstring {
+    let result = (|| -> Result<String, String> {
+        let input: String = env.get_string(&text).map_err(|e| e.to_string())?.into();
+        let engine = opencc_engines()
+            .lock()
+            .map_err(|_| "OpenCC registry poisoned")?
+            .get(&handle)
+            .cloned()
+            .ok_or("Closed OpenCC engine")?;
+        Ok(engine.convert(&input, to_simplified != 0))
+    })();
+    match result {
+        Ok(converted) => env.new_string(converted).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut()),
+        Err(error) => {
+            let _ = env.throw_new("java/lang/IllegalStateException", error);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_madeinhk_cantonesevoicekeyboard_opencc_NativeOpenCc_nativeDestroy(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) {
+    if let Ok(mut reg) = opencc_engines().lock() {
+        reg.remove(&handle);
+    }
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_madeinhk_cantonesevoicekeyboard_quick_NativeQuickEngine_nativeDestroy(
     _env: JNIEnv,
