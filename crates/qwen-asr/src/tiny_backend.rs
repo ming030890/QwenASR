@@ -141,8 +141,8 @@ impl TinyAsrAndroidEngine {
         if let Some(lm_arc) = &self.lm {
             let lm_clone = Arc::clone(lm_arc);
             session.set_rescorer(
-                Some(Box::new(move |cands: &[(f32, usize, String)]| {
-                    rescore_nbest_with_kblm(&lm_clone, cands)
+                Some(Box::new(move |left_ctx: &str, cands: &[(f32, usize, String)]| {
+                    rescore_nbest_with_kblm(&lm_clone, left_ctx, cands)
                 })),
                 KBLM_RESCORE_BEAM,
             );
@@ -154,6 +154,7 @@ impl TinyAsrAndroidEngine {
 #[cfg(feature = "kblm")]
 fn rescore_nbest_with_kblm(
     lm_arc: &Arc<Mutex<NeuralLanguageModel>>,
+    left_ctx: &str,
     cands: &[(f32, usize, String)],
 ) -> usize {
     if cands.len() < 2 {
@@ -163,7 +164,7 @@ fn rescore_nbest_with_kblm(
         return 0;
     };
     let (nleft, _nright) = lm.context_lengths();
-    let initial = lm.context("", "");
+    let initial = lm.context(left_ctx, "");
     let mut indices: HashMap<Vec<usize>, usize> = HashMap::new();
     let mut groups: Vec<(Vec<usize>, Vec<(usize, usize, usize)>)> = Vec::new();
     let mut paths: Vec<Vec<f32>> = Vec::with_capacity(cands.len());

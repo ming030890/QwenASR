@@ -39,7 +39,7 @@ pub(crate) const CAP: i64 = 20 * SR;
 /// Silence after the audio of a full pass (the model writes the last word only once it has heard some).
 pub(crate) const TAIL: usize = 12800;
 
-pub type NbestRescorer = alloc::boxed::Box<dyn FnMut(&[(f32, usize, String)]) -> usize + Send>;
+pub type NbestRescorer = alloc::boxed::Box<dyn FnMut(&str, &[(f32, usize, String)]) -> usize + Send>;
 
 pub struct Session<'m> {
     m: &'m Models,
@@ -80,6 +80,7 @@ pub struct Session<'m> {
     prev_ends: Vec<(f64, String)>, // and the one before it
     last_frozen: Vec<(f64, String)>, // last few frozen words (end s, norm) to dedup late stream tail after freeze
     committed: Vec<Vec<Word>>, // kept only when tinypar is set, to format with full context at finish()
+    committed_tail: String,    // recent committed text passed as left context to external LM rescorer
     ctx_graph: Option<crate::context::ContextGraph>, // context biasing for full-context re-decodes
     rescorer: Option<NbestRescorer>,                 // optional external LM N-best rescorer on final passes
     rescore_beam: usize,
@@ -130,6 +131,7 @@ impl<'m> Session<'m> {
             prev_ends: Vec::new(),
             last_frozen: Vec::new(),
             committed: Vec::new(),
+            committed_tail: String::new(),
             ctx_graph: None,
             rescorer: None,
             rescore_beam: 8,
@@ -384,7 +386,8 @@ impl<'m> Session<'m> {
                     }
                 }
                 if unique_cands.len() >= 2 {
-                    let best_idx = self.rescorer.as_mut().unwrap()(&unique_cands).min(unique_toks.len() - 1);
+                    let best_idx = self.rescorer.as_mut().unwrap()(&self.committed_tail, &unique_cands)
+                        .min(unique_toks.len() - 1);
                     unique_toks.swap_remove(best_idx)
                 } else {
                     unique_toks.into_iter().next().unwrap_or_default()
@@ -457,6 +460,19 @@ impl<'m> Session<'m> {
         }
         if self.m.para.is_some() {
             self.committed.push(words.clone());
+        }
+        for w in &words {
+            if !self.committed_tail.is_empty() && !w.join {
+                self.committed_tail.push(' ');
+            }
+            self.committed_tail.push_str(&w.text);
+        }
+        if self.committed_tail.len() > 256 {
+            let mut cut = self.committed_tail.len() - 192;
+            while cut < self.committed_tail.len() && !self.committed_tail.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.committed_tail.drain(..cut);
         }
         self.ev.push(Event::Commit(words));
         self.ended = is_end(&self.open[n - 1].w, &self.m.asr.langs[self.lang]);
