@@ -41,10 +41,10 @@ impl TinyAsrAndroidEngine {
             return None;
         }
 
-        // Pin calling thread to a single highest-frequency cpufreq cluster BEFORE tinyasr's
-        // thread pool starts, so worker threads inherit single-cluster affinity and activate
-        // cpufreq-aware `one_clock()` adaptive spinning (14-17% fewer cycles on Android ARM64).
-        crate::affinity::pin_current_thread_to_fastest_cluster();
+        // Size the thread pool to a single highest-frequency cpufreq cluster (2..4 cores).
+        // `tinyasr::par::Pool` spawns its workers lazily on first use inside the dedicated
+        // ASR worker thread (which pins itself to this cluster), so we avoid pinning the
+        // caller's shared Kotlin coroutine thread here.
         let cluster_cores = crate::affinity::get_single_fastest_cluster();
         let threads = if n_threads <= 1 {
             cluster_cores.len().clamp(2, 4)

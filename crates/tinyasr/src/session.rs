@@ -1,12 +1,9 @@
-//! Live recognition: the logic of the web demo's worker (asr/tinyzipf/web/demo_template.html).
-//!
-//! One streaming pass (320 ms chunks) over all the audio gives the live text; the "open" region (after the last
-//! frozen sentence) is re-decoded with full context at every short pause and every 0.32 s of new audio (less often on a
-//! slow device), with left context before it. Speech / silence: Silero VAD. A sentence ends when the model's
-//! end-of-turn head says the speaker has finished (read at 0.24 s of silence, from a second pass over the turn; a "no"
-//! again at 0.48 s), after 3 s of silence anyway, or when the re-decode writes . ? ! and the next sentence has already
-//! started; `finish` freezes everything (the last sentence's end: see `close_last`). The language is fixed for the
-//! session: to change it, start another one.
+//! Live recognition: one streaming pass (320 ms chunks) over all the audio gives the live text; the "open" region
+//! (after the last frozen segment) is re-decoded with full context at every short pause and every 0.32 s of new audio
+//! (less often on a slow device), with left context before it. Speech / silence: Silero VAD. The engine always trusts
+//! the model for punctuation and never synthesizes full stops or ellipses on silence or finish; sentences freeze only
+//! when the model itself writes a sentence end followed by new speech, when the open region passes `CAP` (20 s), or on
+//! `finish`. The language is fixed for the session: to change it, start another one.
 
 use alloc::string::String;
 use alloc::vec;
@@ -16,7 +13,7 @@ use crate::model::Token;
 
 #[cfg(not(feature = "std"))]
 use crate::compat::F64Ext;
-use crate::text::{W, balance_quotes, cap, end_mark, is_end, norm, show_quotes, spans, trim_trail, units, words};
+use crate::text::{W, balance_quotes, cap, is_end, norm, show_quotes, spans, units, words};
 use crate::vad::{CHUNK, VadState};
 use crate::{Event, Models, Options, Word};
 
@@ -27,8 +24,6 @@ pub(crate) const FR: i64 = 640;
 const CTX: i64 = 4 * SR;
 /// Frames of quiet that count as a pause (0.32 s).
 const PAUSE: i64 = 8;
-/// Silence the end-of-turn head is asked after (0.24 s).
-pub(crate) const PAD: i64 = 6;
 /// Re-decode at least this often (0.32 s) while there is new audio: the stream's words are often corrected by the
 /// re-decode, so this is how soon the right word shows. A slow device re-decodes less often: the gap after each one is
 /// twice its time (at most ~1/3 of real time).
@@ -70,9 +65,6 @@ pub struct Session<'m> {
     vbuf: Vec<f32>,
     vst: VadState,
     v_on: bool,
-    spoke: bool,
-    eou: bool,
-    turn0: i64,
     gap: f64,
     ctx_len: i64,
     ended: bool,
@@ -81,7 +73,6 @@ pub struct Session<'m> {
     last_shown: String,
     finished: bool,
     ev: Vec<Event>,
-    unfinished: bool, // in a pause the end-of-turn head says the speaker goes on after
     skip_stream: bool, // second-pass only (enabled dynamically when falling behind)
     stream_secs: f64,  // cumulative wall time spent in stream.accept()
     stream_aud: i64,   // cumulative samples passed to stream.accept()
@@ -124,9 +115,6 @@ impl<'m> Session<'m> {
             vbuf: Vec::new(),
             vst: VadState::new(),
             v_on: false,
-            spoke: false,
-            eou: false,
-            turn0: 0,
             gap: 0.0,
             ctx_len: 0,
             ended: true,
@@ -135,7 +123,6 @@ impl<'m> Session<'m> {
             last_shown: String::new(),
             finished: false,
             ev: Vec::new(),
-            unfinished: false,
             skip_stream: false,
             stream_secs: 0.0,
             stream_aud: 0,
@@ -219,7 +206,6 @@ impl<'m> Session<'m> {
             self.stream.finish();
         }
         self.redecode(true);
-        self.close_last();
         self.commit(true);
         self.stoks.clear();
         self.display();
@@ -269,6 +255,7 @@ impl<'m> Session<'m> {
     }
 
     /// Samples [a, b) from the kept buffer.
+    #[allow(dead_code)]
     fn audio(&self, a: i64, b: i64) -> &[f32] {
         let lo = (a - self.aud0).clamp(0, self.aud.len() as i64) as usize;
         let hi = (b - self.aud0).clamp(lo as i64, self.aud.len() as i64) as usize;
@@ -331,19 +318,13 @@ impl<'m> Session<'m> {
             tw.drain(..k);
         }
         // the tail's first letter is capitalized as one string (the first word with a letter)
-        let mut open = self.cap_first(&self.open);
+        let open = self.cap_first(&self.open);
         let from = open.last().map_or(self.last_end, |w| w.end as f64); // the tail goes on after the open words
         let mut tail: Vec<Word> = self.out(&tw, tw.iter().map(|w| w.w.clone()), from);
         if self.open.is_empty() && self.ended {
             if let Some(w) = tail.iter_mut().find(|w| w.text.chars().any(|c| c.is_alphanumeric())) {
                 w.text = cap(&w.text);
             }
-        }
-        // a pause the end-of-turn head says the speaker goes on after: "..." on the last word shown (no mark or a
-        // plain full stop) until speech comes back; shown only, never committed
-        let lang = &self.m.asr.langs[self.lang];
-        if let Some(w) = if tail.is_empty() { open.last_mut() } else { tail.last_mut() }.filter(|w| self.unfinished && open_end(&w.text, lang)) {
-            w.text = close(&w.text, false, lang);
         }
         let mut key = String::new();
         for w in open.iter().chain([Word { text: "\0".into(), start: 0.0, end: 0.0, join: false }].iter()).chain(&tail) {
@@ -515,65 +496,20 @@ impl<'m> Session<'m> {
         }
     }
 
-    /// The sentence is over (end of utterance): freeze the open text, words the re-decode did not give taken from the
-    /// stream; a dot is added if the model wrote none.
-    fn end_sentence(&mut self) {
-        let p0 = self.pos - self.quiet * FR; // where the pause began
-        if self.full_dirty || self.full_at < self.pos - FR {
-            self.redecode(true);
-        }
-        let o0 = self.open0 as f64 / SR as f64;
-        let after = self.open.last().map_or(o0, |w| w.te + 0.04);
-        let lim = p0 as f64 / SR as f64 + 0.5;
-        let extra: Vec<W> = self.stream_words().into_iter().filter(|w| w.t >= after && w.t >= o0 && w.t < lim).collect();
-        self.open.extend(extra);
-        self.spoke = false;
-        self.unfinished = false;
-        self.turn0 = self.pos;
-        let Some(last) = self.open.last_mut() else {
-            // nothing said (a noise the VAD took for speech): done with this audio, as in file mode; left in the open
-            // region, it would be decoded again with the next sentence, and the model writes words on it
-            self.open0 = self.pos - FR;
-            self.ctx_len = 0;
-            self.trim();
-            return;
-        };
-        if !is_end(&last.w, &self.m.asr.langs[self.lang]) {
-            last.w = crate::compat::cat_char(trim_trail(&last.w, &self.m.asr.langs[self.lang]), end_mark(&self.m.asr.langs[self.lang]));
-        }
-        self.freeze(self.open.len(), self.pos - FR, 0);
-    }
-
-    /// End of audio with the last sentence open: if it ends with no mark or a plain full stop, the end-of-turn head
-    /// (on the turn with at least 0.24 s of silence after it, as it hears a pause) decides: the speaker had finished,
-    /// a full stop (kept, or added); they were cut off mid-thought, "..." (the model writes a full stop on cut-off
-    /// speech too: the audio it decodes ends in silence). ? ! and "..." stay. Without the head the text stays.
-    fn close_last(&mut self) {
-        let lang = &self.m.asr.langs[self.lang];
-        if self.open.last().is_none_or(|w| !open_end(&w.w, lang)) {
-            return;
-        }
-        let eou_win = if self.opt.low_cpu { 10 * SR } else { 30 * SR };
-        let from = self.aud0.max(self.turn0).max(self.pos - eou_win);
-        let mut turn = self.audio(from, self.pos).to_vec();
-        turn.resize(turn.len() + (PAD - self.quiet.min(PAD)) as usize * FR as usize, 0.0);
-        let Some(p) = self.m.eou(&turn, self.lang) else { return };
-        self.ev.push(Event::Eou { at: self.pos as f32 / SR as f32, p });
-        if let Some(last) = self.open.last_mut() {
-            last.w = close(&last.w, p > 0.5, &self.m.asr.langs[self.lang]);
-        }
-    }
-
     /// One 40 ms frame (the last one of the audio may be shorter; it is zero padded).
     fn frame(&mut self, fr: &[f32]) {
-        let mut f = vec![0.0; FR as usize];
+        let mut f = [0.0f32; FR as usize];
         f[..fr.len()].copy_from_slice(fr);
         self.aud.extend_from_slice(&f);
         self.pos += FR;
+        let mut display_dirty = false;
         if !self.skip_stream {
             let t0 = self.now();
             let new = self.stream.accept(fr);
-            self.stoks.extend(new);
+            if !new.is_empty() {
+                self.stoks.extend(new);
+                display_dirty = true;
+            }
             if let (Some(a), Some(b)) = (t0, self.now()) {
                 self.stream_secs += b - a;
                 self.stream_aud += FR;
@@ -581,7 +517,10 @@ impl<'m> Session<'m> {
                 // passes: drop streaming and rely on the full-context second pass directly
                 if self.stream_aud >= SR && self.stream_secs / (self.stream_aud as f64 / SR as f64) > 0.55 {
                     self.skip_stream = true;
-                    self.stoks.clear();
+                    if !self.stoks.is_empty() {
+                        self.stoks.clear();
+                        display_dirty = true;
+                    }
                 }
             }
         }
@@ -594,59 +533,8 @@ impl<'m> Session<'m> {
             self.v_on = p > vad_on || (self.v_on && p > vad_off);
         }
         let voiced = self.v_on;
-        // end of utterance: the end-of-turn head at 0.24 s of silence (it was trained on 0-0.5 s of silence after the
-        // speech), from a second pass over the turn so far (<= 30 s); ended at P > 0.5, frozen at 0.48 s of silence so
-        // the re-decode hears the word's end (speech before that cancels it); a "no" is asked again at 0.48 s; or
-        // after 3 s of silence anyway (without the head: 1.6 s)
-        if voiced {
-            self.spoke = true;
-            self.eou = false;
-            self.unfinished = false;
-        } else if self.spoke {
-            let q = self.quiet + 1;
-            self.quiet = q; // end_sentence reads where the pause began
-            let head = self.m.asr.has_head();
-            let eou_win = if self.opt.low_cpu { 10 * SR } else { 30 * SR };
-            if head && !self.opt.low_cpu && q == 6 {
-                let from = self.aud0.max(self.turn0).max(self.pos - eou_win);
-                if let Some(p) = self.m.eou(self.audio(from, self.pos), self.lang) {
-                    self.ev.push(Event::Eou { at: self.pos as f32 / SR as f32, p });
-                    if p > 0.5 {
-                        self.eou = true;
-                    } else {
-                        self.unfinished = true;
-                    }
-                }
-            } else if head && q == 12 {
-                // a "not done" at 0.24 s is asked again on the longer silence (still inside the head's 0-0.5 s);
-                // in low_cpu mode this is the single EOU check per pause, and its time counts toward `self.gap`
-                let mut end = self.eou;
-                if !end {
-                    let from = self.aud0.max(self.turn0).max(self.pos - eou_win);
-                    let t0 = if self.opt.low_cpu { self.now() } else { None };
-                    let x = self.audio(from, self.pos);
-                    if let Some(p) = self.m.eou(x, self.lang) {
-                        if self.opt.low_cpu {
-                            let secs = match (t0, self.now()) {
-                                (Some(a), Some(b)) => b - a,
-                                _ => x.len() as f64 / SR as f64 * self.opt.decode_rtf as f64,
-                            };
-                            self.gap += 3.0 * secs * SR as f64;
-                        }
-                        self.ev.push(Event::Eou { at: self.pos as f32 / SR as f32, p });
-                        end = p > 0.5;
-                        self.unfinished = !end;
-                    }
-                }
-                self.eou = false;
-                if end {
-                    self.end_sentence();
-                }
-            } else if q == if head { 75 } else { 40 } {
-                self.end_sentence();
-            }
-            self.quiet = q - 1;
-        }
+        // Never freeze or synthesize punctuation on silence pauses: users may pause mid-thought, and
+        // `compress()` + `CAP` already keep long pauses cheap and bounded.
         self.quiet = if voiced { 0 } else { self.quiet + 1 };
         self.vf.push(voiced);
         if voiced {
@@ -654,6 +542,11 @@ impl<'m> Session<'m> {
         }
         if self.stoks.len() > self.ntok {
             self.full_dirty = true; // the stream heard something even if the VAD did not say so
+        }
+        // Discard pure leading silence before any speech has been heard so idle mic time does not grow `aud`.
+        if self.open.is_empty() && self.stoks.is_empty() && !voiced && self.quiet > 50 {
+            self.open0 = (self.pos - 25 * FR).max(self.open0);
+            self.trim();
         }
         // at most ~1/3 of real time on re-decodes (1/4 in low_cpu): the next one waits for 2x (3x) the audio the last one took
         let refresh = if self.opt.low_cpu { REFRESH * 2 } else { REFRESH };
@@ -665,8 +558,11 @@ impl<'m> Session<'m> {
             && (self.quiet >= PAUSE || self.pos - self.full_at >= refresh)
         {
             self.redecode(false);
+            display_dirty = true;
         }
-        self.display();
+        if display_dirty {
+            self.display();
+        }
     }
 }
 
@@ -720,39 +616,65 @@ pub(crate) fn longest_pause(ws: &[W]) -> Option<usize> {
     best
 }
 
-/// A last word the end-of-turn head may still close: no . ? ! or a plain full stop (not "..."). Not Khmer: its chat
-/// style has no mark at the end of a message (and no "...").
-pub(crate) fn open_end(w: &str, lang: &crate::model::LangInfo) -> bool {
-    lang.code != "km" && (!is_end(w, lang) || (w.ends_with(end_mark(lang)) && !w.ends_with("...")))
-}
-
-/// The last word of the audio closed: a full stop if the speaker had finished, else "..." (a full stop taken off).
-pub(crate) fn close(w: &str, finished: bool, lang: &crate::model::LangInfo) -> String {
-    let base = trim_trail(w.trim_end_matches(end_mark(lang)), lang);
-    if finished { crate::compat::cat_char(base, end_mark(lang)) } else { crate::compat::cat2(base, "...") }
-}
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::LangInfo;
 
-    /// The end-of-turn rules' marks: no mark or a plain full stop is closed ("..." or the full stop); ? ! "..." stay;
-    /// Khmer is never closed.
     #[test]
-    fn closing_marks() {
-        let (ru, km) = (LangInfo::new("ru"), LangInfo { full_stop: '។', ..LangInfo::new("km") });
-        for w in ["идея", "идея.", "идея,", "идея;"] {
-            assert!(open_end(w, &ru), "{w}");
-            assert_eq!(close(w, false, &ru), "идея...", "{w}");
-            assert_eq!(close(w, true, &ru), "идея.", "{w}");
+    fn compress_caps_long_internal_pauses_and_leading_silence() {
+        // 5 s leading silence (125 frames), 1 s speech (25 frames), 5 s pause (125 frames), 1 s speech (25 frames)
+        let n = 300;
+        let fr = vec![0.0f32; n * FR as usize];
+        let mut vf = vec![false; n];
+        for i in 125..150 {
+            vf[i] = true;
         }
-        for w in ["идея?", "идея!", "идея...", "идея…", "«идея?»"] {
-            assert!(!open_end(w, &ru), "{w}");
+        for i in 275..300 {
+            vf[i] = true;
         }
-        for w in ["ទៅ", "ទៅ។"] {
-            assert!(!open_end(w, &km), "{w}");
+        let (x, map) = compress(&fr, &vf, 0);
+        // Leading silence capped to 25 frames, internal 125-frame pause capped to 20 + 20 = 40 frames
+        assert_eq!(map.len(), 25 + 25 + 40 + 25);
+        assert_eq!(x.len(), map.len() * FR as usize + TAIL);
+    }
+
+    #[test]
+    fn long_pause_does_not_force_commit_or_full_stop() {
+        let model_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../cantonese-voice-keyboard/model_pack_a/src/main/assets/qwen-asr-m4-lmhead-int8");
+        let tzf = model_dir.join("model.tzf");
+        let vad = model_dir.join("silero_vad.onnx");
+        let wav = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/android-assets/cv_yue_000.wav");
+        if !tzf.is_file() || !vad.is_file() || !wav.is_file() {
+            return;
         }
+        let models = Models::load_file(&tzf, &vad).expect("load packaged model.tzf");
+        let bytes = std::fs::read(&wav).expect("read wav");
+        let pcm: Vec<f32> = bytes[44..]
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+            .collect();
+        let mut session = Session::new(&models, "yue", Options::default()).expect("new session");
+        let mut mid_commits = 0usize;
+        // Feed first 1.5s of speech, then 3.0s of thinking silence
+        let head_len = pcm.len().min(24_000);
+        for chunk in pcm[..head_len].chunks(1024) {
+            for ev in session.push(chunk) {
+                if matches!(ev, Event::Commit(_)) {
+                    mid_commits += 1;
+                }
+            }
+        }
+        let silence = vec![0.0f32; 48_000]; // 3.0 s > old 1.6 s timeout
+        for chunk in silence.chunks(1024) {
+            for ev in session.push(chunk) {
+                if matches!(ev, Event::Commit(_)) {
+                    mid_commits += 1;
+                }
+            }
+        }
+        assert_eq!(mid_commits, 0, "3s thinking pause must not force-commit or inject full stop");
+        let fin = session.finish();
+        assert!(fin.iter().any(|ev| matches!(ev, Event::Commit(ws) if !ws.is_empty())));
     }
 }

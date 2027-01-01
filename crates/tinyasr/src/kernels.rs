@@ -1829,20 +1829,21 @@ impl Quant {
         #[allow(unsafe_code)]
         if path == Path::Mmla && (p1 - p0 == 1 || p1 - p0 == 2) && (2 * p1) <= m && g % 16 == 0 && k % g == 0 {
             let pairs = p1 - p0;
-            let o0 = (2 * p0 - r0) * stride - c0;
+            let row_off = (2 * p0 - r0) * stride;
             assert!(act.q.len() >= pairs * 2 * k && act.s.len() >= pairs * ng * 4);
             while jp + 2 <= jp1 && (jp + 2) * 8 <= n {
                 let j0 = jp * 8;
+                let off = row_off + (j0 - c0);
                 let w0 = &self.w[jp * pb..(jp + 1) * pb];
                 let w1 = &self.w[(jp + 1) * pb..(jp + 2) * pb];
                 let sw0 = &self.s[jp * ng * 8..(jp + 1) * ng * 8];
                 let sw1 = &self.s[(jp + 1) * ng * 8..(jp + 2) * ng * 8];
-                assert!(o0 + j0 + (2 * pairs - 1) * stride + 16 <= out.len());
+                assert!(off + (2 * pairs - 1) * stride + 16 <= out.len());
                 assert!(w0.len() >= k * if self.int4 { 4 } else { 8 } && w1.len() >= k * if self.int4 { 4 } else { 8 });
                 assert!(sw0.len() >= ng * 8 && sw1.len() >= ng * 8);
                 // SAFETY: all slices and bounds are asserted above; i8mm is enabled on Path::Mmla.
                 unsafe {
-                    let op = out[o0 + j0..].as_mut_ptr();
+                    let op = out[off..].as_mut_ptr();
                     let bp = bias[j0..].as_ptr();
                     for pp in 0..pairs {
                         let qa = act.q.as_ptr().add(pp * 2 * k);

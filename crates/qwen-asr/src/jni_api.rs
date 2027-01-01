@@ -642,14 +642,16 @@ fn start_tiny_asr_worker(
                     }
 
                     let events = session.push(&samples);
-                    let hyp = crate::tiny_backend::apply_session_events(
-                        events,
-                        &mut committed,
-                        &mut partial,
-                    );
-                    if !hyp.is_empty() && hyp != last_hypothesis {
-                        notify_hypothesis(&java_vm, &listener, &hyp);
-                        last_hypothesis = hyp;
+                    if !events.is_empty() {
+                        let hyp = crate::tiny_backend::apply_session_events(
+                            events,
+                            &mut committed,
+                            &mut partial,
+                        );
+                        if !hyp.is_empty() && hyp != last_hypothesis {
+                            notify_hypothesis(&java_vm, &listener, &hyp);
+                            last_hypothesis = hyp;
+                        }
                     }
 
                     if let Some(finalize) = stop_msg {

@@ -147,6 +147,7 @@ pub(crate) fn cat_idx(a: &str, mut i: usize, b: &str) -> alloc::string::String {
 }
 
 #[inline(never)]
+#[allow(dead_code)]
 pub(crate) fn cat_char(a: &str, c: char) -> alloc::string::String {
     let mut s = alloc::string::String::with_capacity(a.len() + c.len_utf8());
     s.push_str(a);

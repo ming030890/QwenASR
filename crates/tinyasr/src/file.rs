@@ -14,8 +14,8 @@ use alloc::vec::Vec;
 
 use crate::model::Token;
 
-use crate::session::{CAP, FR, PAD, SR, close, compress, longest_pause, open_end};
-use crate::text::{W, balance_quotes, cap, end_mark, heard_until, is_end, show_quotes, spans, trim_trail, units, words};
+use crate::session::{CAP, FR, SR, compress, longest_pause};
+use crate::text::{W, balance_quotes, cap, heard_until, is_end, show_quotes, spans, units, words};
 use crate::vad::{CHUNK, VadState};
 use crate::{Models, Word};
 
@@ -329,7 +329,6 @@ impl Transcription<'_> {
                 }
             }
             let full = !end && b >= cap_end && (b < n || !self.audio_eof); // cut short: more speech may follow
-            let last = !end && self.audio_eof && b >= n; // the audio ends inside the sentence
             let a = self.open0.saturating_sub(self.ctx).max(self.base_frame);
             let cg = self.ctx_graph.as_ref();
             let (tk, map) = match pre {
@@ -351,24 +350,7 @@ impl Transcription<'_> {
                 heard_until(w, t);
             }
             let (keep, next, ctx) = if !full || ws.len() < 2 {
-                // a sentence end or the end of the audio
-                if end {
-                    if let Some(last) = ws.last_mut() {
-                        if !is_end(&last.w, &self.m.asr.langs[self.lang]) {
-                            last.w = crate::compat::cat_char(trim_trail(&last.w, &self.m.asr.langs[self.lang]), end_mark(&self.m.asr.langs[self.lang]));
-                        }
-                    }
-                } else if last && ws.last().is_some_and(|w| open_end(&w.w, &self.m.asr.langs[self.lang])) {
-                    // the audio ends inside the sentence, with no mark or a plain full stop: the end-of-turn head (as
-                    // live, on the turn with at least 0.24 s of silence after it) gives a full stop if the speaker had
-                    // finished, "..." if not
-                    let from = self.open0.max(b.saturating_sub(750));
-                    let mut turn = self.audio_slice(from, b).to_vec();
-                    turn.resize(turn.len() + (PAD as usize - quiet.min(PAD as usize)) * FR as usize, 0.0);
-                    if let (Some(p), Some(w)) = (self.m.eou(&turn, self.lang), ws.last_mut()) {
-                        w.w = close(&w.w, p > 0.5, &self.m.asr.langs[self.lang]);
-                    }
-                }
+                // Always trust the model's own punctuation; never synthesize full stops or ellipses.
                 (ws.len(), b, 0)
             } else if let Some(j) = (0..ws.len() - 1).rev().find(|&j| is_end(&ws[j].w, &self.m.asr.langs[self.lang])) {
                 (j + 1, cut(&ws, j), (SR / FR) as usize)

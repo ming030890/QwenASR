@@ -6,7 +6,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::kernels::{Packed, gemm, sigmoid, tanh};
+use crate::kernels::{Packed, gemm, gemm_into, sigmoid, sigmoid_inplace, tanh};
 
 #[cfg(not(feature = "std"))]
 use crate::compat::F32Ext;
@@ -94,36 +94,55 @@ impl Vad {
     pub fn chunk(&self, st: &mut VadState, x: &[f32]) -> f32 {
         assert_eq!(x.len(), CHUNK);
         // context + chunk, reflect-padded by 64 on the right
-        let n = CTX + CHUNK;
-        let mut a = vec![0.0; n + 64];
+        const N: usize = CTX + CHUNK;
+        let mut a = [0.0f32; N + 64];
         a[..CTX].copy_from_slice(&st.ctx);
-        a[CTX..n].copy_from_slice(x);
+        a[CTX..N].copy_from_slice(x);
         for i in 0..64 {
-            a[n + i] = a[n - 2 - i];
+            a[N + i] = a[N - 2 - i];
         }
         st.ctx.copy_from_slice(&x[CHUNK - CTX..]);
-        // STFT magnitudes: 4 frames x 129 bins (time-major)
-        let t = (a.len() - 256) / 128 + 1;
-        let mut frames = vec![0.0; t * 256];
-        for (i, f) in frames.chunks_exact_mut(256).enumerate() {
+        // STFT magnitudes: 4 frames x 129 bins (time-major), zero heap allocations
+        const T: usize = (N + 64 - 256) / 128 + 1;
+        let mut frames_buf = [0.0f32; T * 256];
+        for (i, f) in frames_buf.chunks_exact_mut(256).enumerate() {
             f.copy_from_slice(&a[i * 128..i * 128 + 256]);
         }
-        let spec = gemm(&frames, t, &self.basis, None);
-        let mut h: Vec<f32> = spec.chunks_exact(258).flat_map(|r| (0..129).map(move |k| (r[k] * r[k] + r[129 + k] * r[129 + k]).sqrt())).collect();
-        let (mut frames, mut ch) = (t, 129);
+        let mut spec = [0.0f32; T * 258];
+        gemm_into(&frames_buf, T, &self.basis, None, &mut spec);
+        let mut h = crate::pool::any(T * 129);
+        for (ti, r) in spec.chunks_exact(258).enumerate() {
+            let dst = &mut h[ti * 129..(ti + 1) * 129];
+            for k in 0..129 {
+                dst[k] = (r[k] * r[k] + r[129 + k] * r[129 + k]).sqrt();
+            }
+        }
+        let (mut frames, mut ch) = (T, 129);
         for c in &self.convs {
             let out_t = (frames - 1) / c.stride + 1;
             let col = im2col(&h, frames, ch, out_t, c.stride);
+            crate::pool::give(h);
             h = gemm(&col, out_t, &c.w, Some(&c.b));
+            crate::pool::give(col);
             h.iter_mut().for_each(|v| *v = v.max(0.0));
             (frames, ch) = (out_t, c.w.n);
         }
-        // one frame of 128 left: LSTM cell (gates i, f, g, o)
-        let gi = gemm(&h[..H], 1, &self.w_ih, Some(&self.b));
-        let gh = gemm(&st.h, 1, &self.w_hh, None);
+        // one frame of 128 left: LSTM cell (gates i, f, g, o), stack-allocated + NEON sigmoid
+        let mut gi = [0.0f32; 4 * H];
+        let mut gh = [0.0f32; 4 * H];
+        gemm_into(&h[..H], 1, &self.w_ih, Some(&self.b), &mut gi);
+        crate::pool::give(h);
+        gemm_into(&st.h, 1, &self.w_hh, None, &mut gh);
+        for j in 0..4 * H {
+            gi[j] += gh[j];
+        }
+        sigmoid_inplace(&mut gi[..2 * H]);
+        sigmoid_inplace(&mut gi[3 * H..4 * H]);
         for j in 0..H {
-            let g = |k: usize| gi[k * H + j] + gh[k * H + j];
-            let (i, f, c, o) = (sigmoid(g(0)), sigmoid(g(1)), tanh(g(2)), sigmoid(g(3)));
+            let i = gi[j];
+            let f = gi[H + j];
+            let c = tanh(gi[2 * H + j]);
+            let o = gi[3 * H + j];
             st.c[j] = f * st.c[j] + i * c;
             st.h[j] = o * tanh(st.c[j]);
         }
@@ -134,7 +153,7 @@ impl Vad {
 
 /// Rows of [channel][tap] for a k=3, pad=1 convolution over time-major input (frames x ch).
 pub fn im2col(x: &[f32], frames: usize, ch: usize, out_frames: usize, stride: usize) -> Vec<f32> {
-    let mut col = vec![0.0; out_frames * ch * 3];
+    let mut col = crate::pool::zeros(out_frames * ch * 3);
     for (t, row) in col.chunks_exact_mut(ch * 3).enumerate() {
         for j in 0..3 {
             let src = (t * stride + j) as isize - 1;

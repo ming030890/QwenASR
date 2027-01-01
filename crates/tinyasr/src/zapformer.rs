@@ -306,9 +306,13 @@ impl ZapEmbed {
 
 // ---------------------------------------------------------------------------------------------- relpos basis
 
-/// Triangular angular-frequency basis for relative lags `-(t-1)..=(t-1)`.
-/// Returns row-major `(2*t - 1) x (2 * NUM_FREQS)` where each row is `[re[0..64], im[0..64]]`.
-fn angular_freq_basis(t: usize) -> Vec<f32> {
+/// Compute non-negative lag rows `0..t` (each `2 * NUM_FREQS`: `[re[0..64], im[0..64]]`) into `pos_lags`.
+fn extend_pos_lags(pos_lags: &mut Vec<f32>, t: usize) {
+    let nf2 = 2 * NUM_FREQS;
+    let cur = pos_lags.len() / nf2;
+    if cur >= t {
+        return;
+    }
     let low = 0.001f64;
     let lo = low.ln();
     let hi = (1.0 + low).ln();
@@ -319,41 +323,79 @@ fn angular_freq_basis(t: usize) -> Vec<f32> {
     }
     let mut wl = [0.0f64; NUM_FREQS];
     let mut wr = [0.0f64; NUM_FREQS];
-    let mut sf = [0.0f64; NUM_FREQS];
+    let mut inv_sf = [0.0f64; NUM_FREQS];
     for k in 0..NUM_FREQS {
         wl[k] = if k == 0 { freqs[1] - freqs[0] } else { freqs[k] - freqs[k - 1] };
         wr[k] = if k + 1 == NUM_FREQS { freqs[NUM_FREQS - 1] - freqs[NUM_FREQS - 2] } else { freqs[k + 1] - freqs[k] };
-        sf[k] = 0.5 * (wl[k] + wr[k]);
+        inv_sf[k] = 2.0 / (wl[k] + wr[k]);
     }
 
-    let n_lags = 2 * t - 1;
-    let nf2 = 2 * NUM_FREQS;
-    let mut basis = vec![0.0f32; n_lags * nf2];
-    let zero_idx = t - 1;
-    for k in 0..NUM_FREQS {
-        basis[zero_idx * nf2 + k] = 1.0;
+    pos_lags.resize(t * nf2, 0.0);
+    if cur == 0 {
+        for k in 0..NUM_FREQS {
+            pos_lags[k] = 1.0;
+        }
     }
-    // Exact symmetry: re(-dt) = re(dt), im(-dt) = -im(dt) -> half the cos/sin evaluations.
-    for d in 1..t {
+    for d in cur.max(1)..t {
         let dt = d as f64;
-        let t2 = dt * dt;
-        let pos_off = (zero_idx + d) * nf2;
-        let neg_off = (zero_idx - d) * nf2;
+        let inv_t2 = 1.0 / (dt * dt);
+        let off = d * nf2;
         for k in 0..NUM_FREQS {
             let c = freqs[k];
             let ang = c * dt;
             let ang_r = (c - wr[k]) * dt;
             let ang_l = (c + wl[k]) * dt;
-            let inv_sf = 1.0 / sf[k];
-            let re = (((ang.cos() - ang_r.cos()) / (wr[k] * t2) + (ang.cos() - ang_l.cos()) / (wl[k] * t2)) * inv_sf) as f32;
-            let im = (((ang.sin() - ang_r.sin()) / (wr[k] * t2) + (ang.sin() - ang_l.sin()) / (wl[k] * t2)) * inv_sf) as f32;
-            basis[pos_off + k] = re;
-            basis[pos_off + NUM_FREQS + k] = im;
-            basis[neg_off + k] = re;
-            basis[neg_off + NUM_FREQS + k] = -im;
+            let (s_ang, c_ang) = ang.sin_cos();
+            let (s_r, c_r) = ang_r.sin_cos();
+            let (s_l, c_l) = ang_l.sin_cos();
+            let scale = inv_sf[k] * inv_t2;
+            let re = (((c_ang - c_r) / wr[k] + (c_ang - c_l) / wl[k]) * scale) as f32;
+            let im = (((s_ang - s_r) / wr[k] + (s_ang - s_l) / wl[k]) * scale) as f32;
+            pos_lags[off + k] = re;
+            pos_lags[off + NUM_FREQS + k] = im;
+        }
+    }
+}
+
+/// Fill `(2*t - 1) x (2 * NUM_FREQS)` basis from precomputed non-negative lag rows using exact symmetry
+/// (`re(-dt) = re(dt)`, `im(-dt) = -im(dt)`).
+fn assemble_basis(pos_lags: &[f32], t: usize) -> Vec<f32> {
+    let n_lags = 2 * t - 1;
+    let nf2 = 2 * NUM_FREQS;
+    let mut basis = any(n_lags * nf2);
+    let zero_idx = t - 1;
+    basis[zero_idx * nf2..(zero_idx + 1) * nf2].copy_from_slice(&pos_lags[..nf2]);
+    for d in 1..t {
+        let src = &pos_lags[d * nf2..(d + 1) * nf2];
+        let pos_off = (zero_idx + d) * nf2;
+        let neg_off = (zero_idx - d) * nf2;
+        basis[pos_off..pos_off + nf2].copy_from_slice(src);
+        basis[neg_off..neg_off + NUM_FREQS].copy_from_slice(&src[..NUM_FREQS]);
+        let neg_im = &mut basis[neg_off + NUM_FREQS..neg_off + nf2];
+        let src_im = &src[NUM_FREQS..nf2];
+        for k in 0..NUM_FREQS {
+            neg_im[k] = -src_im[k];
         }
     }
     basis
+}
+
+/// Triangular angular-frequency basis for relative lags `-(t-1)..=(t-1)`.
+/// Returns pooled row-major `(2*t - 1) x (2 * NUM_FREQS)` where each row is `[re[0..64], im[0..64]]`.
+fn angular_freq_basis(t: usize) -> Vec<f32> {
+    #[cfg(feature = "std")]
+    {
+        static CACHE: std::sync::Mutex<Vec<f32>> = std::sync::Mutex::new(Vec::new());
+        let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        extend_pos_lags(&mut guard, t);
+        assemble_basis(&guard, t)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        let mut pos_lags = Vec::new();
+        extend_pos_lags(&mut pos_lags, t);
+        assemble_basis(&pos_lags, t)
+    }
 }
 
 // ---------------------------------------------------------------------------------------------- blocks
@@ -425,11 +467,13 @@ impl ZapConv {
 
         // Causal depthwise conv1d + causal weighted mean, then multiply by y_gate
         let mut h = any(t * d);
-        let mut cumsum = vec![0.0f32; d];
+        let mut cumsum = zeros(d);
+        let wm = &self.wm_w[..d];
         for i in 0..t {
             let cur = &x_part[i * d..(i + 1) * d];
+            let cs = &mut cumsum[..d];
             for c in 0..d {
-                cumsum[c] += cur[c];
+                cs[c] += cur[c];
             }
             let inv_n = 1.0 / (i + 1) as f32;
             let dst = &mut h[i * d..(i + 1) * d];
@@ -445,9 +489,10 @@ impl ZapConv {
             );
             let yg = &y_gate[i * d..(i + 1) * d];
             for c in 0..d {
-                dst[c] = (dst[c] + cumsum[c] * inv_n * self.wm_w[c]) * yg[c];
+                dst[c] = (dst[c] + cs[c] * inv_n * wm[c]) * yg[c];
             }
         }
+        give(cumsum);
         give(x_part);
         give(y_gate);
 
@@ -533,16 +578,19 @@ impl ZapAttn {
 
         // Causal weighted mean over gated v_all
         let mut wm = any(t * vdim);
-        let mut cumsum = vec![0.0f32; vdim];
+        let mut cumsum = zeros(vdim);
+        let wmw = &self.wm_w[..vdim];
         for i in 0..t {
             let vrow = &v_all[i * vdim..(i + 1) * vdim];
             let wrow = &mut wm[i * vdim..(i + 1) * vdim];
+            let cs = &mut cumsum[..vdim];
             let inv_n = 1.0 / (i + 1) as f32;
             for c in 0..vdim {
-                cumsum[c] += vrow[c];
-                wrow[c] = cumsum[c] * inv_n * self.wm_w[c];
+                cs[c] += vrow[c];
+                wrow[c] = cs[c] * inv_n * wmw[c];
             }
         }
+        give(cumsum);
 
         // Per-head Q, K*scale, P, V -> attention -> out_v (t x vdim)
         let k_scale = 1.0 / (qd as f32).sqrt();
@@ -698,7 +746,7 @@ impl ZapStack {
 
         // Zero-copy downsample_by: x_full (t_pad x d0) is ALREADY row-major (t x (ds * d0))!
         let mut src = self.proj.apply(x_full, t);
-        let mut bypass = vec![0.0f32; t * dim];
+        let mut bypass = any(t * dim);
         let r0 = self.residual_scales[0];
         let isc = self.input_scale;
         for i in 0..t * dim {
@@ -708,6 +756,7 @@ impl ZapStack {
 
         let basis = angular_freq_basis(t);
         let basis_p = Packed::from_rows(&basis, 2 * t - 1, 2 * NUM_FREQS);
+        give(basis);
         for (l, layer) in self.layers.iter().enumerate() {
             layer.forward(&mut src, t, dim, &basis_p, chunk_s, left_chunks);
             let rl = self.residual_scales[l + 1];
@@ -718,6 +767,7 @@ impl ZapStack {
         give(src);
 
         let delta = self.proj_t.apply(&bypass, t);
+        give(bypass);
         debug_assert_eq!(delta.len(), t * full_dim);
         add(x_full, &delta);
         give(delta);
@@ -856,5 +906,42 @@ impl ZapEncoder {
         e.truncate(t_out * enc_dim);
         self.out_norm.apply(&mut e, enc_dim);
         (e, t_out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn angular_freq_basis_cache_matches_growth_and_symmetry() {
+        let nf2 = 2 * NUM_FREQS;
+        let b1 = angular_freq_basis(8);
+        let b2 = angular_freq_basis(32);
+        let b3 = angular_freq_basis(16);
+        assert_eq!(b1.len(), (2 * 8 - 1) * nf2);
+        assert_eq!(b2.len(), (2 * 32 - 1) * nf2);
+        assert_eq!(b3.len(), (2 * 16 - 1) * nf2);
+        // Zero-lag row is [1..1, 0..0]
+        let z2 = 31 * nf2;
+        for k in 0..NUM_FREQS {
+            assert_eq!(b2[z2 + k], 1.0);
+            assert_eq!(b2[z2 + NUM_FREQS + k], 0.0);
+        }
+        // Symmetry and consistency between cached calls of different lengths
+        for d in 1..8 {
+            let p1 = (7 + d) * nf2;
+            let p2 = (31 + d) * nf2;
+            let n2 = (31 - d) * nf2;
+            for k in 0..NUM_FREQS {
+                assert_eq!(b1[p1 + k], b2[p2 + k]);
+                assert_eq!(b1[p1 + NUM_FREQS + k], b2[p2 + NUM_FREQS + k]);
+                assert_eq!(b2[n2 + k], b2[p2 + k]);
+                assert_eq!(b2[n2 + NUM_FREQS + k], -b2[p2 + NUM_FREQS + k]);
+            }
+        }
+        give(b1);
+        give(b2);
+        give(b3);
     }
 }
