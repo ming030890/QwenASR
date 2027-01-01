@@ -39,7 +39,7 @@ pub(crate) const CAP: i64 = 20 * SR;
 /// Silence after the audio of a full pass (the model writes the last word only once it has heard some).
 pub(crate) const TAIL: usize = 12800;
 
-pub type NbestRescorer = alloc::boxed::Box<dyn FnMut(&[(f32, String)]) -> usize + Send>;
+pub type NbestRescorer = alloc::boxed::Box<dyn FnMut(&[(f32, usize, String)]) -> usize + Send>;
 
 pub struct Session<'m> {
     m: &'m Models,
@@ -362,9 +362,10 @@ impl<'m> Session<'m> {
             let rbeam = self.rescore_beam.max(beam);
             let nbest = self.m.asr.full_nbest(&x, self.lang, rbeam, true, self.ctx_graph.as_ref());
             if nbest.len() >= 2 {
-                let mut unique_cands: Vec<(f32, String)> = Vec::new();
+                let mut unique_cands: Vec<(f32, usize, String)> = Vec::new();
                 let mut unique_toks: Vec<Vec<Token>> = Vec::new();
                 for (lp, toks) in nbest {
+                    let asr_tokens = toks.len();
                     let mapped: Vec<Token> = toks
                         .iter()
                         .map(|t| Token { frame: map[(t.frame as usize).min(map.len() - 1)] as u32, ..*t })
@@ -377,8 +378,8 @@ impl<'m> Session<'m> {
                         }
                         text.push_str(&w.w);
                     }
-                    if !unique_cands.iter().any(|(_, s)| *s == text) {
-                        unique_cands.push((lp, text));
+                    if !unique_cands.iter().any(|(_, _, s)| *s == text) {
+                        unique_cands.push((lp, asr_tokens, text));
                         unique_toks.push(toks);
                     }
                 }

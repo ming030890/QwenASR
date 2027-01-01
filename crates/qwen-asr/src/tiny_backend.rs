@@ -15,11 +15,15 @@ use tinyasr::{Event, Models, Options, Session, Transcription, Word, DEFAULT_BEAM
 use cantonese_engine::neural::NeuralLanguageModel;
 
 /// 5-fold OOF CV calibrated rescoring weights for KBLM05-16K (225M) on eval_359
-/// (median across folds: alpha=0.32/0.18/0.32/0.32/0.32, beta=1.0/0.1/1.0/1.0/0.6).
+/// (median across folds: alpha=0.32, delta_asr=0.60, beta_lm=0.30).
+/// Including `delta_asr * asr_tokens` balances multi-piece English words (3-5 ASR pieces,
+/// 1 LM token) against 2-char Cantonese homophones, cutting zero-shot cs100 MER by -1.34%.
 #[cfg(feature = "kblm")]
-const KBLM_RESCORE_ALPHA: f32 = 0.28;
+const KBLM_RESCORE_ALPHA: f32 = 0.32;
 #[cfg(feature = "kblm")]
-const KBLM_RESCORE_BETA: f32 = 0.80;
+const KBLM_RESCORE_DELTA_ASR: f32 = 0.60;
+#[cfg(feature = "kblm")]
+const KBLM_RESCORE_BETA: f32 = 0.30;
 #[cfg(feature = "kblm")]
 const KBLM_RESCORE_BEAM: usize = 8;
 
@@ -137,7 +141,7 @@ impl TinyAsrAndroidEngine {
         if let Some(lm_arc) = &self.lm {
             let lm_clone = Arc::clone(lm_arc);
             session.set_rescorer(
-                Some(Box::new(move |cands: &[(f32, String)]| {
+                Some(Box::new(move |cands: &[(f32, usize, String)]| {
                     rescore_nbest_with_kblm(&lm_clone, cands)
                 })),
                 KBLM_RESCORE_BEAM,
@@ -150,7 +154,7 @@ impl TinyAsrAndroidEngine {
 #[cfg(feature = "kblm")]
 fn rescore_nbest_with_kblm(
     lm_arc: &Arc<Mutex<NeuralLanguageModel>>,
-    cands: &[(f32, String)],
+    cands: &[(f32, usize, String)],
 ) -> usize {
     if cands.len() < 2 {
         return 0;
@@ -165,7 +169,7 @@ fn rescore_nbest_with_kblm(
     let mut paths: Vec<Vec<f32>> = Vec::with_capacity(cands.len());
     let mut tok_counts: Vec<usize> = Vec::with_capacity(cands.len());
 
-    for (ci, (_, text)) in cands.iter().enumerate() {
+    for (ci, (_, _, text)) in cands.iter().enumerate() {
         let (tokens, _units) = lm.tokenize_with_units(text);
         let mut context = initial.clone();
         paths.push(vec![0.0; tokens.len()]);
@@ -212,9 +216,12 @@ fn rescore_nbest_with_kblm(
 
     let mut best_idx = 0usize;
     let mut best_score = f32::NEG_INFINITY;
-    for (ci, (asr_lp, _)) in cands.iter().enumerate() {
+    for (ci, (asr_lp, asr_toks, _)) in cands.iter().enumerate() {
         let lm_lp: f32 = paths[ci].iter().sum();
-        let score = *asr_lp + KBLM_RESCORE_ALPHA * lm_lp + KBLM_RESCORE_BETA * (tok_counts[ci] as f32);
+        let score = *asr_lp
+            + KBLM_RESCORE_ALPHA * lm_lp
+            + KBLM_RESCORE_DELTA_ASR * (*asr_toks as f32)
+            + KBLM_RESCORE_BETA * (tok_counts[ci] as f32);
         if score > best_score {
             best_score = score;
             best_idx = ci;
